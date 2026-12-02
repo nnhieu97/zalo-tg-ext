@@ -9,6 +9,7 @@ import type { ZaloAPI, ZaloMessage, ZaloMediaContent, ZaloGroupInfoResponse } fr
 import { appGetGroupInfo, appGetGroupMembersInfo } from './appApi.js';
 import { extractReactionTargetMsgIds } from './reaction.js';
 import { fetchEcardReminderTitle, parseEcardReminderRef } from './reminder.js';
+import { formatZaloCallText, parseZaloCallEvent } from './call.js';
 import { ZALO_MSG_TYPES } from './types.js';
 import { store } from '../store.js';
 import { tgBot } from '../telegram/bot.js';
@@ -1654,18 +1655,40 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         return;
       }
 
-      // ── 8. Link (chat.recommended) ─────────────────────────────────────────
+      // ── 8. Link / Call event (chat.recommended) ────────────────────────────
       if (msgType === ZALO_MSG_TYPES.LINK) {
-        // ── Missed call notification ──────────────────────────────────────────
-        const rawMedia = media as Record<string, unknown>;
-        if (media.action === 'recommened.misscall') {
-          let params: { duration?: number; isCaller?: number; calltype?: number } = {};
-          try { params = JSON.parse(media.params ?? '{}'); } catch { /* ignore */ }
-          const callText = params.calltype === 1 ? '📹 cuộc gọi video nhỡ' : '📞 cuộc gọi thoại nhỡ';
-          const sent = await tg.sendMessage(config.telegram.groupId, callText, tgBase);
+        const callEvent = parseZaloCallEvent(media.action, media.params, msg.isSelf);
+        if (callEvent) {
+          console.log(
+            `[Zalo→TG] Call (${callEvent.kind}, isSelf=${msg.isSelf}, outgoing=${callEvent.isOutgoing}, video=${callEvent.isVideo}, duration=${callEvent.durationSec ?? 'n/a'}): action=${media.action ?? ''} params=${typeof media.params === 'string' ? media.params : JSON.stringify(media.params ?? '')}`,
+          );
+          const body = escapeHtml(formatZaloCallText(callEvent));
+          const callHtml = (isGroupIncoming && !callEvent.isOutgoing)
+            ? formatGroupMsgHtml(bridgeSenderName, body)
+            : body;
+
+          if (callEvent.isOutgoing && isUserClientReady()) {
+            try {
+              const sent = await sendTextAsUser(callHtml, {
+                threadId: topicId,
+                replyTo: tgReplyMsgId,
+              });
+              saveTgMapping(sent);
+              return;
+            } catch (userErr) {
+              console.error('[Zalo→TG] Lỗi gửi thông báo cuộc gọi qua User-bot, fallback sang Bot:', userErr);
+            }
+          }
+
+          const sent = await tg.sendMessage(config.telegram.groupId, callHtml, {
+            ...tgBase,
+            parse_mode: 'HTML',
+          });
           saveTgMapping(sent);
           return;
         }
+
+        const rawMedia = media as Record<string, unknown>;
         const href = media.href
           || (typeof rawMedia['src']  === 'string' ? rawMedia['src']  : '')
           || (typeof rawMedia['msg']  === 'string' ? rawMedia['msg']  : '')
