@@ -1660,7 +1660,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         const callEvent = parseZaloCallEvent(media.action, media.params, msg.isSelf);
         if (callEvent) {
           console.log(
-            `[Zalo→TG] Call (${callEvent.kind}, isSelf=${msg.isSelf}, outgoing=${callEvent.isOutgoing}, video=${callEvent.isVideo}, duration=${callEvent.durationSec ?? 'n/a'}): action=${media.action ?? ''} params=${typeof media.params === 'string' ? media.params : JSON.stringify(media.params ?? '')}`,
+            `[Zalo→TG] Call (${callEvent.kind}, isSelf=${msg.isSelf}, outgoing=${callEvent.isOutgoing}, video=${callEvent.isVideo}, duration=${callEvent.durationSec ?? 'n/a'}, reason=${callEvent.reason ?? 'n/a'}): action=${media.action ?? ''} params=${typeof media.params === 'string' ? media.params : JSON.stringify(media.params ?? '')}`,
           );
           const body = escapeHtml(formatZaloCallText(callEvent));
           const callHtml = (isGroupIncoming && !callEvent.isOutgoing)

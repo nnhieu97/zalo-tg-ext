@@ -5,6 +5,7 @@ export interface ZaloCallEvent {
   isOutgoing: boolean;
   isVideo: boolean;
   durationSec?: number;
+  reason?: number;
 }
 
 const CALL_ACTION_KINDS: Readonly<Record<string, ZaloCallKind>> = {
@@ -14,6 +15,17 @@ const CALL_ACTION_KINDS: Readonly<Record<string, ZaloCallKind>> = {
   'recommended.calltime': 'answered',
   'recommened.groupcall': 'group',
   'recommended.groupcall': 'group',
+};
+
+const OUTGOING_MISSED_BY_REASON: Readonly<Record<number, (mediaLabel: string) => string>> = {
+  0: () => 'Người nhận không liên lạc được',
+  1: mediaLabel => `Cuộc gọi ${mediaLabel} Người nhận bận`,
+  3: mediaLabel => `Người nhận từ chối cuộc gọi ${mediaLabel}`,
+  4: mediaLabel => `Bạn đã hủy cuộc gọi ${mediaLabel}`,
+};
+
+const INCOMING_MISSED_BY_REASON: Readonly<Record<number, (mediaLabel: string) => string>> = {
+  3: mediaLabel => `Bạn đã từ chối cuộc gọi ${mediaLabel}`,
 };
 
 function parseParamsObject(rawParams: unknown): Record<string, unknown> {
@@ -54,7 +66,7 @@ function parseVideoFlag(value: unknown): boolean {
   return false;
 }
 
-function parseDurationSeconds(value: unknown): number | undefined {
+function parseNonNegativeInt(value: unknown): number | undefined {
   if (typeof value === 'string' && value.trim() === '') return undefined;
   if (typeof value !== 'number' && typeof value !== 'string') return undefined;
   const parsed = Number(value);
@@ -82,13 +94,16 @@ export function parseZaloCallEvent(
     kind,
     isOutgoing: explicitCaller ?? isSelf,
     isVideo: parseVideoFlag(params.calltype ?? params.callType),
-    durationSec: parseDurationSeconds(params.duration),
+    durationSec: parseNonNegativeInt(params.duration),
+    reason: parseNonNegativeInt(params.reason),
   };
 }
 
-/** Format non-negative seconds into Vietnamese call duration text (`X phút Y giây`). */
+/** Format non-negative seconds into concise Vietnamese duration text. */
 export function formatCallDuration(durationSec: number): string {
   const safe = Math.max(0, Math.floor(durationSec));
+  if (safe < 60) return `${safe} giây`;
+
   const hours = Math.floor(safe / 3600);
   const minutes = Math.floor((safe % 3600) / 60);
   const seconds = safe % 60;
@@ -97,27 +112,37 @@ export function formatCallDuration(durationSec: number): string {
     : `${minutes} phút ${seconds} giây`;
 }
 
-/** Format a parsed Zalo call event into clean user-facing Vietnamese text. */
+/** Format a parsed Zalo call event into user-facing Vietnamese text matching Zalo. */
 export function formatZaloCallText(event: ZaloCallEvent): string {
   const icon = event.isVideo ? '📹' : '📞';
   const mediaLabel = event.isVideo ? 'video' : 'thoại';
 
   if (event.kind === 'group') {
-    const base = event.isVideo ? `${icon} Cuộc gọi video nhóm` : `${icon} Cuộc gọi nhóm`;
-    return event.durationSec !== undefined && event.durationSec > 0
-      ? `${base} (${formatCallDuration(event.durationSec)})`
+    const base = event.isVideo ? 'Cuộc gọi video nhóm' : 'Cuộc gọi nhóm';
+    const text = event.durationSec !== undefined && event.durationSec > 0
+      ? `${base} ${formatCallDuration(event.durationSec)}`
       : base;
+    return `${icon} ${text}`;
   }
 
   if (event.kind === 'missed') {
-    return event.isOutgoing
-      ? `${icon} Cuộc gọi ${mediaLabel} đi (không trả lời)`
-      : `${icon} Cuộc gọi ${mediaLabel} nhỡ`;
+    if (event.isOutgoing) {
+      const byReason = event.reason !== undefined ? OUTGOING_MISSED_BY_REASON[event.reason] : undefined;
+      const text = byReason
+        ? byReason(mediaLabel)
+        : `Cuộc gọi ${mediaLabel} đi ${formatCallDuration(event.durationSec ?? 0)}`;
+      return `${icon} ${text}`;
+    }
+
+    const byReason = event.reason !== undefined ? INCOMING_MISSED_BY_REASON[event.reason] : undefined;
+    const text = byReason ? byReason(mediaLabel) : `Bạn bị nhỡ cuộc gọi ${mediaLabel}`;
+    return `${icon} ${text}`;
   }
 
   const directionLabel = event.isOutgoing ? 'đi' : 'đến';
-  const base = `${icon} Cuộc gọi ${mediaLabel} ${directionLabel}`;
-  return event.durationSec !== undefined
-    ? `${base} (${formatCallDuration(event.durationSec)})`
+  const base = `Cuộc gọi ${mediaLabel} ${directionLabel}`;
+  const text = event.durationSec !== undefined
+    ? `${base} ${formatCallDuration(event.durationSec)}`
     : base;
+  return `${icon} ${text}`;
 }
