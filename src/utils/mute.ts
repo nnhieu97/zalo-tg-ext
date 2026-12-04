@@ -2,6 +2,9 @@ export const TG_MUTE_FOREVER = 2_147_483_647;
 export const TG_MUTE_FOREVER_THRESHOLD = 2_000_000_000;
 export const ZALO_MAX_TIMED_MUTE_SEC = 30 * 24 * 3600;
 export const ZALO_MIN_TIMED_MUTE_SEC = 60;
+export const ZALO_MUTE_DEFAULT_TTL_MS = 5_000;
+export const ZALO_MUTE_MUTED_TTL_MS = 120_000;
+export const ZALO_MUTE_RATE_LIMIT_COOLDOWN_MS = 60_000;
 
 export interface ZaloMuteEntryLike {
   duration: number;
@@ -111,5 +114,148 @@ export function telegramMuteToZaloSpec(
   return {
     action: 'mute',
     duration: Math.max(ZALO_MIN_TIMED_MUTE_SEC, remaining),
+  };
+}
+
+export interface ZaloMuteSnapshot {
+  groups: Map<string, number>;
+  peers: Map<string, number>;
+  startedAtMs: number;
+}
+
+export interface ZaloMuteThreadHint {
+  threadId: string;
+  type: 0 | 1;
+}
+
+export interface ZaloMuteStateCacheOptions {
+  defaultTtlMs?: number;
+  mutedThreadTtlMs?: number;
+  rateLimitCooldownMs?: number;
+  now?: () => number;
+  onFetchError?: (err: unknown, info: { usedCached: boolean; isRateLimited: boolean }) => void;
+}
+
+export function isZaloRateLimitError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return code === -69 || code === '-69';
+}
+
+export function getMuteUntilFromSnapshot(
+  snapshot: Pick<ZaloMuteSnapshot, 'groups' | 'peers'>,
+  threadId: string,
+  type: 0 | 1,
+  nowSec = Math.floor(Date.now() / 1000),
+): number {
+  const raw = (type === 1 ? snapshot.groups : snapshot.peers).get(threadId) ?? 0;
+  if (raw <= 0) return 0;
+  if (raw < TG_MUTE_FOREVER_THRESHOLD && raw <= nowSec) return 0;
+  return raw;
+}
+
+/**
+ * Cache + singleflight coordinator for Zalo's `getMute()` endpoint:
+ * - Coalesces concurrent callers so only one `getMute()` request runs at a time.
+ * - Uses 5s TTL for active/unmuted threads and 120s TTL for already-muted threads.
+ * - Applies a 60s cooldown on Zalo rate-limit (`code: -69`) and falls back to the
+ *   existing snapshot instead of clearing mute states on transient API failures.
+ */
+export function createZaloMuteStateCache(options: ZaloMuteStateCacheOptions = {}) {
+  const defaultTtlMs = options.defaultTtlMs ?? ZALO_MUTE_DEFAULT_TTL_MS;
+  const mutedThreadTtlMs = options.mutedThreadTtlMs ?? ZALO_MUTE_MUTED_TTL_MS;
+  const rateLimitCooldownMs = options.rateLimitCooldownMs ?? ZALO_MUTE_RATE_LIMIT_COOLDOWN_MS;
+  const now = options.now ?? (() => Date.now());
+
+  let snapshot: ZaloMuteSnapshot | null = null;
+  let pendingFetch: Promise<ZaloMuteSnapshot> | null = null;
+  let cooldownUntilMs = 0;
+
+  const emptySnapshot = (startedAtMs: number): ZaloMuteSnapshot => ({
+    groups: new Map(),
+    peers: new Map(),
+    startedAtMs,
+  });
+
+  const runFetch = (
+    fetcher: () => Promise<Pick<ZaloMuteSnapshot, 'groups' | 'peers'>>,
+    rethrowOnError: boolean,
+  ): Promise<ZaloMuteSnapshot> => {
+    if (pendingFetch) return pendingFetch;
+
+    const startedAtMs = now();
+    const promise = (async (): Promise<ZaloMuteSnapshot> => {
+      try {
+        const fresh = await fetcher();
+        snapshot = {
+          groups: fresh.groups,
+          peers: fresh.peers,
+          startedAtMs,
+        };
+        cooldownUntilMs = 0;
+        return snapshot;
+      } catch (err) {
+        const isRateLimited = isZaloRateLimitError(err);
+        if (isRateLimited) {
+          cooldownUntilMs = now() + rateLimitCooldownMs;
+        }
+        options.onFetchError?.(err, { usedCached: snapshot !== null, isRateLimited });
+        if (rethrowOnError) throw err;
+        return snapshot ?? emptySnapshot(startedAtMs);
+      } finally {
+        pendingFetch = null;
+      }
+    })();
+
+    pendingFetch = promise;
+    return promise;
+  };
+
+  return {
+    getState(
+      fetcher: () => Promise<Pick<ZaloMuteSnapshot, 'groups' | 'peers'>>,
+      threadHint?: ZaloMuteThreadHint,
+    ): Promise<ZaloMuteSnapshot> {
+      if (pendingFetch) return pendingFetch;
+
+      const nowMs = now();
+      if (snapshot) {
+        const isMutedThread = threadHint
+          ? getMuteUntilFromSnapshot(snapshot, threadHint.threadId, threadHint.type, Math.floor(nowMs / 1000)) > 0
+          : false;
+        const ttlMs = isMutedThread ? mutedThreadTtlMs : defaultTtlMs;
+        if (nowMs - snapshot.startedAtMs < ttlMs || nowMs < cooldownUntilMs) {
+          return Promise.resolve(snapshot);
+        }
+      } else if (nowMs < cooldownUntilMs) {
+        return Promise.resolve(emptySnapshot(nowMs));
+      }
+
+      return runFetch(fetcher, false);
+    },
+
+    refresh(fetcher: () => Promise<Pick<ZaloMuteSnapshot, 'groups' | 'peers'>>): Promise<ZaloMuteSnapshot> {
+      return runFetch(fetcher, true);
+    },
+
+    invalidate(threadHint?: ZaloMuteThreadHint, muteUntil?: number): void {
+      if (!snapshot) return;
+      if (threadHint && muteUntil !== undefined) {
+        const targetMap = threadHint.type === 1 ? snapshot.groups : snapshot.peers;
+        if (muteUntil > 0) targetMap.set(threadHint.threadId, muteUntil);
+        else targetMap.delete(threadHint.threadId);
+      }
+      // Force the next lookup to refresh from Zalo while preserving existing mute
+      // entries as a fallback in case the refresh hits rate-limit (-69).
+      snapshot.startedAtMs = 0;
+    },
+
+    getCooldownRemainingMs(): number {
+      return Math.max(0, cooldownUntilMs - now());
+    },
+
+    peek(): ZaloMuteSnapshot | null {
+      return snapshot;
+    },
   };
 }

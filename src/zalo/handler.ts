@@ -20,7 +20,13 @@ import type { ZaloStyle } from '../utils/format.js';
 import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, reactionSummaryStore, reactionEventDedupeStore, aliasCache, friendsCache, recentlyRecalledMsgIds, recallNotifiedStore, type ZaloQuoteData } from '../store.js';
 import { tgQueue } from '../utils/tgQueue.js';
 import { zaloApiWithRetry } from '../utils/zaloRetry.js';
-import { getZaloMuteExpiresAt, telegramMuteToZaloSpec } from '../utils/mute.js';
+import {
+  createZaloMuteStateCache,
+  getMuteUntilFromSnapshot,
+  getZaloMuteExpiresAt,
+  telegramMuteToZaloSpec,
+  type ZaloMuteThreadHint,
+} from '../utils/mute.js';
 import { maybeAutoReply } from './autoReply.js';
 import { initTopicsBackupAndRestore } from './topicsBackup.js';
 import {
@@ -32,6 +38,7 @@ import {
   sendVoiceAsUser,
   sendAnimationAsUser,
   sendFileAsUser,
+  markTopicUnmutedInCache,
   syncTelegramTopicMute,
   fetchTelegramTopicMuteStates,
   setTelegramTopicMuteChangeHandler,
@@ -233,8 +240,22 @@ interface ZaloMuteEntry {
   currentTime?: number;
 }
 
-const MUTED_GROUPS_TTL = 5 * 1000; // 5 s — short TTL so Zalo unmute/mute takes effect quickly while bursting albums stay cached
-let _mutedCache: { groups: Map<string, number>; peers: Map<string, number>; ts: number } | null = null;
+function formatMuteFetchError(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const e = err as { message?: unknown; code?: unknown };
+    const msg = typeof e.message === 'string' ? e.message : String(err);
+    return e.code !== undefined ? `${msg} (code: ${String(e.code)})` : msg;
+  }
+  return String(err);
+}
+
+const _zaloMuteCache = createZaloMuteStateCache({
+  onFetchError: (err, { usedCached, isRateLimited }) => {
+    const fallbackNote = usedCached ? 'giữ nguyên trạng thái mute cũ' : 'chưa có cache';
+    const cooldownNote = isRateLimited ? ', tạm nghỉ 60s' : '';
+    console.warn(`[Zalo→TG] Lỗi đọc trạng thái mute Zalo: ${formatMuteFetchError(err)} (${fallbackNote}${cooldownNote})`);
+  },
+});
 
 async function fetchMutedZaloState(
   api: ZaloAPI,
@@ -252,38 +273,29 @@ async function fetchMutedZaloState(
     }
     return map;
   };
-  const state = {
+  return {
     groups: toMap(muteInfo.groupChatEntries),
     peers:  toMap(muteInfo.chatEntries),
-    ts: Date.now(),
   };
-  _mutedCache = state;
-  return state;
 }
 
 /**
  * Currently-muted Zalo thread ids → Telegram-compatible muteUntil timestamp,
- * cached for a minute. getMute() returns `groupChatEntries` (groups) and
- * `chatEntries` (DMs).
+ * cached with 5s TTL for active threads, 120s for muted threads, and 60s
+ * cooldown after Zalo rate-limit (-69).
  */
 async function getMutedZaloState(
   api: ZaloAPI,
-): Promise<{ groups: Map<string, number>; peers: Map<string, number> }> {
-  const cached = _mutedCache;
-  if (cached && Date.now() - cached.ts < MUTED_GROUPS_TTL) return cached;
-
-  try {
-    return await fetchMutedZaloState(api);
-  } catch (err) {
-    console.warn('[Zalo→TG] Failed to fetch Zalo mute state:', err);
-    return { groups: new Map(), peers: new Map() };
-  }
+  threadHint?: ZaloMuteThreadHint,
+) {
+  return _zaloMuteCache.getState(() => fetchMutedZaloState(api), threadHint);
 }
 
 /** Skip-muted-groups behavior (opt-in): drop messages from muted Zalo groups. */
 async function isMutedZaloGroup(api: ZaloAPI, groupId: string): Promise<boolean> {
   if (!config.zalo.skipMutedGroups) return false;
-  return (await getMutedZaloState(api)).groups.has(groupId);
+  const state = await getMutedZaloState(api, { threadId: groupId, type: 1 });
+  return getMuteUntilFromSnapshot(state, groupId, 1) > 0;
 }
 
 /**
@@ -296,12 +308,8 @@ async function getZaloMuteUntilForThread(
   type: 0 | 1,
 ): Promise<number> {
   if (!config.zalo.muteSilentMirror) return 0;
-  const { groups, peers } = await getMutedZaloState(api);
-  const rawMuteUntil = (type === 1 ? groups : peers).get(threadId) ?? 0;
-  if (rawMuteUntil <= 0) return 0;
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (rawMuteUntil < 2_000_000_000 && rawMuteUntil <= nowSec) return 0;
-  return rawMuteUntil;
+  const state = await getMutedZaloState(api, { threadId, type });
+  return getMuteUntilFromSnapshot(state, threadId, type);
 }
 
 // In-flight topic creation promises — prevents duplicate topic creation when
@@ -493,6 +501,7 @@ async function _doCreateTopic(
 
   const topicId = topic.message_thread_id;
   store.set({ topicId, zaloId, type, name: displayName });
+  markTopicUnmutedInCache(topicId);
   console.log(`[Zalo→TG] New topic: "${name}" (topicId=${topicId})`);
 
   // Pin group avatar as the first message in the topic
@@ -2846,8 +2855,8 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         entry.zaloId,
         threadType,
       );
-      // Xoá cache mute Zalo để tin nhắn kế tiếp đọc trạng thái mới nhất
-      _mutedCache = null;
+      // Cập nhật trạng thái mới vào cache mute Zalo và làm mới ở lần đọc kế tiếp
+      _zaloMuteCache.invalidate({ threadId: entry.zaloId, type: entry.type }, isMuted ? muteUntil : 0);
       const label = spec.action === 'unmute'
         ? 'UNMUTED'
         : (spec.duration === -1 ? 'MUTED (forever)' : `MUTED (${spec.duration}s)`);
@@ -2865,9 +2874,9 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
 
     let zaloMutes: { groups: Map<string, number>; peers: Map<string, number> };
     try {
-      zaloMutes = await fetchMutedZaloState(api);
-    } catch (err) {
-      console.warn('[MuteSync] Không thể đọc trạng thái mute Zalo lúc khởi động, bỏ qua:', err);
+      zaloMutes = await _zaloMuteCache.refresh(() => fetchMutedZaloState(api));
+    } catch {
+      console.warn('[MuteSync] Không thể đọc trạng thái mute Zalo lúc khởi động, bỏ qua.');
       return;
     }
 

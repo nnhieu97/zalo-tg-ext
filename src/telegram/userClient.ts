@@ -24,6 +24,13 @@ let _userSelfId: number | null = null;
 let _groupInputPeer: tl.TypeInputPeer | null = null;
 const _topicMuteUntilCache = new Map<number, number>();
 const _selfMuteEchoSuppress = new Map<number, { isMuted: boolean; untilMs: number }>();
+const _pendingTopicMuteQueries = new Map<number, Promise<number | undefined>>();
+
+/** Đánh dấu topic mới tạo đã ở trạng thái unmuted để tránh gọi updateNotifySettings thừa. */
+export function markTopicUnmutedInCache(topicId: number): void {
+    if (topicId <= 0) return;
+    _topicMuteUntilCache.set(topicId, 0);
+}
 
 export interface TelegramTopicMuteEvent {
     topicId: number;
@@ -275,7 +282,17 @@ export async function syncTelegramTopicMute(
 
     const nowSec = Math.floor(Date.now() / 1000);
     const targetMuteUntil = normalizeTargetMuteUntil(muteUntilOrFlag, nowSec);
-    const cached = _topicMuteUntilCache.get(topicId);
+    let cached = _topicMuteUntilCache.get(topicId);
+    if (cached === undefined) {
+        let query = _pendingTopicMuteQueries.get(topicId);
+        if (!query) {
+            query = fetchTelegramTopicMuteStates([topicId])
+                .then(states => states.get(topicId))
+                .finally(() => { _pendingTopicMuteQueries.delete(topicId); });
+            _pendingTopicMuteQueries.set(topicId, query);
+        }
+        cached = await query;
+    }
     if (cached !== undefined && isSameMuteState(cached, targetMuteUntil, nowSec)) {
         return false;
     }
