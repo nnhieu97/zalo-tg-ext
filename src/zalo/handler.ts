@@ -10,6 +10,7 @@ import { appGetGroupInfo, appGetGroupMembersInfo } from './appApi.js';
 import { extractReactionTargetMsgIds } from './reaction.js';
 import { fetchEcardReminderTitle, parseEcardReminderRef } from './reminder.js';
 import { formatZaloCallText, parseZaloCallEvent } from './call.js';
+import { formatZaloContactCardHtml, parseZaloContactCard, type ZaloContactCard } from './contact.js';
 import { ZALO_MSG_TYPES } from './types.js';
 import { store } from '../store.js';
 import { tgBot } from '../telegram/bot.js';
@@ -1664,7 +1665,87 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         return;
       }
 
-      // ── 8. Link / Call event (chat.recommended) ────────────────────────────
+      const deliverContactCard = async (initialCard: ZaloContactCard): Promise<void> => {
+        const uid = initialCard.uid ?? '';
+        let contactName = initialCard.name;
+        if (uid && !contactName) {
+          contactName = userCache.getName(uid) ?? undefined;
+          if (!contactName) {
+            try {
+              const resp = await api.getUserInfo(uid) as {
+                changed_profiles?: Record<string, { displayName?: string }>;
+              };
+              const uidKey = uid.includes('_') ? uid : `${uid}_0`;
+              contactName = resp?.changed_profiles?.[uidKey]?.displayName ?? undefined;
+              if (contactName) userCache.save(uid, contactName);
+            } catch { /* non-fatal */ }
+          }
+        }
+        const resolvedCard: ZaloContactCard = {
+          ...initialCard,
+          name: contactName || uid || undefined,
+        };
+        const body = formatZaloContactCardHtml(resolvedCard);
+        const fullHtml = isGroupIncoming ? formatGroupMsgHtml(bridgeSenderName, body) : body;
+
+        const sendTextFallback = async (): Promise<void> => {
+          if (msg.isSelf && isUserClientReady()) {
+            try {
+              const sent = await sendTextAsUser(fullHtml, {
+                threadId: topicId,
+                replyTo: tgReplyMsgId,
+              });
+              saveTgMapping(sent);
+              return;
+            } catch (userErr) {
+              console.error('[Zalo→TG] User-bot sendText (contact) failed, fallback to bot:', userErr);
+            }
+          }
+          const sent = await tg.sendMessage(config.telegram.groupId, fullHtml, {
+            ...tgBase,
+            parse_mode: 'HTML',
+            link_preview_options: { is_disabled: true },
+          });
+          saveTgMapping(sent);
+        };
+
+        if (resolvedCard.qrUrl) {
+          let localPath: string | undefined;
+          try {
+            localPath = await downloadToTemp(resolvedCard.qrUrl, `qr_${Date.now()}.jpg`);
+            if (msg.isSelf && isUserClientReady()) {
+              try {
+                const sent = await sendPhotoAsUser(localPath, {
+                  threadId: topicId,
+                  replyTo: tgReplyMsgId,
+                  caption: fullHtml,
+                });
+                saveTgMapping(sent);
+                return;
+              } catch (userErr) {
+                console.error('[Zalo→TG] User-bot sendPhoto (contact) failed, fallback to bot:', userErr);
+              }
+            }
+            const stream = createReadStream(localPath);
+            const sent = await tg.sendPhoto(
+              config.telegram.groupId,
+              { source: stream },
+              { ...tgBase, caption: fullHtml, parse_mode: 'HTML' },
+            );
+            saveTgMapping(sent);
+            return;
+          } catch {
+            await sendTextFallback();
+            return;
+          } finally {
+            if (localPath) await cleanTemp(localPath).catch(() => undefined);
+          }
+        }
+
+        await sendTextFallback();
+      };
+
+      // ── 8. Link / Call event / Contact card (chat.recommended) ─────────────
       if (msgType === ZALO_MSG_TYPES.LINK) {
         const callEvent = parseZaloCallEvent(media.action, media.params, msg.isSelf);
         if (callEvent) {
@@ -1694,6 +1775,13 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
             parse_mode: 'HTML',
           });
           saveTgMapping(sent);
+          return;
+        }
+
+        const contactCard = parseZaloContactCard(msgType, msg.data.content, media);
+        if (contactCard) {
+          console.log(`[Zalo→TG] ContactCard (${msgType}): ${JSON.stringify(msg.data.content)}`);
+          await deliverContactCard(contactCard);
           return;
         }
 
@@ -1967,67 +2055,10 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       // Before fallback: detect contact card by content shape (contactUid field)
       // Zalo sends contact cards as msgType 'chat.forward' with contactUid in content
       {
-        const rawContent = msg.data.content;
-        const contactUid: string | undefined =
-          (typeof rawContent === 'object' && rawContent !== null && 'contactUid' in rawContent)
-            ? String((rawContent as Record<string, unknown>).contactUid)
-            : (media.contactUid ? String(media.contactUid) : undefined);
-
-        if (contactUid || msgType === ZALO_MSG_TYPES.CONTACT) {
-          const uid = contactUid ?? '';
-          // Fetch display name from userCache or API
-          let contactName = userCache.getName(uid) ?? uid;
-          if (uid && contactName === uid) {
-            try {
-              const resp = await api.getUserInfo(uid) as {
-                changed_profiles?: Record<string, { displayName?: string }>;
-              };
-              const uidKey = uid.includes('_') ? uid : `${uid}_0`;
-              contactName = resp?.changed_profiles?.[uidKey]?.displayName ?? uid;
-              if (contactName !== uid) userCache.save(uid, contactName);
-            } catch { /* non-fatal */ }
-          }
-          const qrUrl: string | undefined =
-            (typeof rawContent === 'object' && rawContent !== null && 'qrCodeUrl' in rawContent)
-              ? String((rawContent as Record<string, unknown>).qrCodeUrl)
-              : media.qrCodeUrl;
-
-          const body = `👤 <b>Danh thiếp</b>\nTên: <b>${escapeHtml(contactName)}</b>\nZalo ID: <code>${uid}</code>`;
-          const fullText = type === ThreadType.Group ? `${groupCaption(bridgeSenderName)}\n${body}` : body;
-
-          if (qrUrl) {
-            // Send QR code image + caption
-            try {
-              const localPath = await downloadToTemp(qrUrl, `qr_${Date.now()}.jpg`);
-              if (msg.isSelf && isUserClientReady()) {
-                try {
-                  const sent = await sendPhotoAsUser(localPath, {
-                    threadId: topicId,
-                    replyTo: tgReplyMsgId,
-                    caption: fullText,
-                  });
-                  saveTgMapping(sent);
-                  return;
-                } catch (userErr) {
-                  console.error('[Zalo→TG] User-bot sendPhoto failed, fallback to bot:', userErr);
-                }
-              }
-              const stream = createReadStream(localPath);
-              const sent = await tg.sendPhoto(
-                config.telegram.groupId,
-                { source: stream },
-                { ...tgBase, caption: fullText, parse_mode: 'HTML' },
-              );
-              saveTgMapping(sent);
-              await cleanTemp(localPath);
-            } catch {
-              const sent = await tg.sendMessage(config.telegram.groupId, fullText, { ...tgBase, parse_mode: 'HTML' });
-              saveTgMapping(sent);
-            }
-          } else {
-            const sent = await tg.sendMessage(config.telegram.groupId, fullText, { ...tgBase, parse_mode: 'HTML' });
-            saveTgMapping(sent);
-          }
+        const contactCard = parseZaloContactCard(msgType, msg.data.content, media);
+        if (contactCard) {
+          console.log(`[Zalo→TG] ContactCard (${msgType}): ${JSON.stringify(msg.data.content)}`);
+          await deliverContactCard(contactCard);
           return;
         }
       }
