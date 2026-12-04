@@ -555,3 +555,40 @@ export async function sendFileAsUser(
         ),
     );
 }
+
+export async function sendStickerAsUser(
+    localPath: string,
+    options: UserSendOptions,
+): Promise<Message> {
+    if (!_userClient) throw new Error('User-bot client chưa sẵn sàng');
+    const base = path.basename(localPath);
+    const fileName = options.fileName ?? (path.extname(base) ? base : `${base}.webp`);
+    const uploaded = await uploadLocalFile(_userClient, localPath, fileName);
+    return sendSingleAsUser(options.threadId, client =>
+        client.sendMedia(
+            config.telegram.groupId,
+            InputMedia.sticker(uploaded, { isAnimated: false }),
+            {
+                threadId: options.threadId,
+                replyTo: options.replyTo,
+            },
+        ),
+    );
+}
+
+export async function sendLocationAsUser(
+    latitude: number,
+    longitude: number,
+    options: UserSendOptions,
+): Promise<Message> {
+    return sendSingleAsUser(options.threadId, client =>
+        client.sendMedia(
+            config.telegram.groupId,
+            InputMedia.geo(latitude, longitude),
+            {
+                threadId: options.threadId,
+                replyTo: options.replyTo,
+            },
+        ),
+    );
+}

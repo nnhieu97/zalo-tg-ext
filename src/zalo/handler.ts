@@ -1,6 +1,7 @@
 import { ThreadType, FriendEventType, MuteAction, MuteDuration } from 'zca-js';
 import type { TelegramEmoji } from 'telegraf/types';
 import { createReadStream } from 'fs';
+import { writeFile } from 'fs/promises';
 import { pathToFileURL } from 'url';
 import path from 'path';
 import QRCode from 'qrcode';
@@ -16,6 +17,7 @@ import { store } from '../store.js';
 import { tgBot } from '../telegram/bot.js';
 import { config } from '../config.js';
 import { downloadToTemp, downloadToTempFromCandidates, cleanTemp, convertSpriteSheetToGif, sanitizeFileName, telegramMediaBatches, runWithConcurrency } from '../utils/media.js';
+import { createSharedTempPath } from '../utils/sharedTemp.js';
 import { applyZaloMarkupHtml, formatGroupMsgHtml, formatGroupMsg, groupCaption, topicName, truncate, escapeHtml } from '../utils/format.js';
 import type { ZaloStyle } from '../utils/format.js';
 import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, reactionSummaryStore, reactionEventDedupeStore, aliasCache, friendsCache, recentlyRecalledMsgIds, recallNotifiedStore, type ZaloQuoteData } from '../store.js';
@@ -39,6 +41,8 @@ import {
   sendVoiceAsUser,
   sendAnimationAsUser,
   sendFileAsUser,
+  sendStickerAsUser,
+  sendLocationAsUser,
   markTopicUnmutedInCache,
   syncTelegramTopicMute,
   fetchTelegramTopicMuteStates,
@@ -1047,6 +1051,62 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         }
       };
 
+      const sendHtmlMessageWithFallback = async (
+        htmlText: string,
+        options?: { preferUserBot?: boolean; disableWebPreview?: boolean },
+      ): Promise<void> => {
+        const preferUserBot = options?.preferUserBot ?? msg.isSelf;
+        if (preferUserBot && isUserClientReady()) {
+          try {
+            const sent = await sendTextAsUser(htmlText, {
+              threadId: topicId,
+              replyTo: tgReplyMsgId,
+            });
+            saveTgMapping(sent);
+            return;
+          } catch (userErr) {
+            console.error('[Zalo→TG] Lỗi gửi qua User-bot, fallback sang Bot:', userErr);
+          }
+        }
+        const sent = await tg.sendMessage(config.telegram.groupId, htmlText, {
+          ...tgBase,
+          parse_mode: 'HTML',
+          ...(options?.disableWebPreview !== undefined
+            ? { link_preview_options: { is_disabled: options.disableWebPreview } }
+            : {}),
+        });
+        saveTgMapping(sent);
+      };
+
+      const sendPhotoWithFallback = async (
+        localPath: string,
+        captionHtml?: string,
+      ): Promise<void> => {
+        if (msg.isSelf && isUserClientReady()) {
+          try {
+            const sent = await sendPhotoAsUser(localPath, {
+              threadId: topicId,
+              replyTo: tgReplyMsgId,
+              caption: captionHtml || undefined,
+            });
+            saveTgMapping(sent);
+            return;
+          } catch (userErr) {
+            console.error('[Zalo→TG] User-bot sendPhoto failed, fallback to bot:', userErr);
+          }
+        }
+        const sent = await tg.sendPhoto(
+          config.telegram.groupId,
+          { source: createReadStream(localPath) },
+          {
+            ...tgBase,
+            parse_mode: 'HTML',
+            ...(captionHtml ? { caption: captionHtml } : {}),
+          },
+        );
+        saveTgMapping(sent);
+      };
+
       // ── 1. Plain text / rich text ─────────────────────────────────────────
       if (msgType === ZALO_MSG_TYPES.TEXT || (text !== null)) {
         // Zalo rich-text messages still use msgType "webchat", but content is
@@ -1388,6 +1448,20 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           return;
         }
         try {
+          if (msg.isSelf && isUserClientReady()) {
+            try {
+              const sent = await sendAnimationAsUser(localPath, {
+                threadId: topicId,
+                replyTo: tgReplyMsgId,
+                caption: caption || undefined,
+              });
+              saveTgMapping(sent);
+              console.log(`[Zalo→TG] GIF sent via User-bot: topic=${topicId} msgId=${sent.id}`);
+              return;
+            } catch (userErr) {
+              console.error('[Zalo→TG] User-bot sendAnimation (GIF) failed, fallback to bot:', userErr);
+            }
+          }
           const sent = await sendAnimationWithFallback(
             localPath,
             tgOpts,
@@ -1616,6 +1690,30 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           const ext = path.extname(new URL(url).pathname).toLowerCase() || '.png';
           const localPath = await downloadToTemp(url, `sticker_${Date.now()}${ext}`);
           try {
+            if (msg.isSelf && isUserClientReady()) {
+              try {
+                const sent = await sendStickerAsUser(localPath, {
+                  threadId: topicId,
+                  replyTo: tgReplyMsgId,
+                });
+                saveTgMapping(sent);
+                console.log(`[Zalo→TG] Sticker sent via User-bot: stickerId=${stickerId} msgId=${sent.id}`);
+                return;
+              } catch (userStickerErr) {
+                console.warn(`[ZaloHandler] User-bot native sticker #${stickerId} failed; trying User-bot photo:`, userStickerErr);
+                try {
+                  const sent = await sendPhotoAsUser(localPath, {
+                    threadId: topicId,
+                    replyTo: tgReplyMsgId,
+                  });
+                  saveTgMapping(sent);
+                  console.log(`[Zalo→TG] Sticker sent as photo via User-bot: stickerId=${stickerId} msgId=${sent.id}`);
+                  return;
+                } catch (userPhotoErr) {
+                  console.error('[Zalo→TG] User-bot sticker photo fallback failed, fallback to bot:', userPhotoErr);
+                }
+              }
+            }
             let sent: { message_id: number };
             try {
               sent = await withLocalMediaFallback(
@@ -1688,62 +1786,20 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         const body = formatZaloContactCardHtml(resolvedCard);
         const fullHtml = isGroupIncoming ? formatGroupMsgHtml(bridgeSenderName, body) : body;
 
-        const sendTextFallback = async (): Promise<void> => {
-          if (msg.isSelf && isUserClientReady()) {
-            try {
-              const sent = await sendTextAsUser(fullHtml, {
-                threadId: topicId,
-                replyTo: tgReplyMsgId,
-              });
-              saveTgMapping(sent);
-              return;
-            } catch (userErr) {
-              console.error('[Zalo→TG] User-bot sendText (contact) failed, fallback to bot:', userErr);
-            }
-          }
-          const sent = await tg.sendMessage(config.telegram.groupId, fullHtml, {
-            ...tgBase,
-            parse_mode: 'HTML',
-            link_preview_options: { is_disabled: true },
-          });
-          saveTgMapping(sent);
-        };
-
         if (resolvedCard.qrUrl) {
           let localPath: string | undefined;
           try {
             localPath = await downloadToTemp(resolvedCard.qrUrl, `qr_${Date.now()}.jpg`);
-            if (msg.isSelf && isUserClientReady()) {
-              try {
-                const sent = await sendPhotoAsUser(localPath, {
-                  threadId: topicId,
-                  replyTo: tgReplyMsgId,
-                  caption: fullHtml,
-                });
-                saveTgMapping(sent);
-                return;
-              } catch (userErr) {
-                console.error('[Zalo→TG] User-bot sendPhoto (contact) failed, fallback to bot:', userErr);
-              }
-            }
-            const stream = createReadStream(localPath);
-            const sent = await tg.sendPhoto(
-              config.telegram.groupId,
-              { source: stream },
-              { ...tgBase, caption: fullHtml, parse_mode: 'HTML' },
-            );
-            saveTgMapping(sent);
+            await sendPhotoWithFallback(localPath, fullHtml);
             return;
           } catch (qrErr) {
             console.warn('[Zalo→TG] ContactCard QR download/send failed, fallback to text:', qrErr);
-            await sendTextFallback();
-            return;
           } finally {
             if (localPath) await cleanTemp(localPath).catch(() => undefined);
           }
         }
 
-        await sendTextFallback();
+        await sendHtmlMessageWithFallback(fullHtml, { disableWebPreview: true });
       };
 
       // ── 8. Link / Call event / Contact card (chat.recommended) ─────────────
@@ -1758,24 +1814,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
             ? formatGroupMsgHtml(bridgeSenderName, body)
             : body;
 
-          if (callEvent.isOutgoing && isUserClientReady()) {
-            try {
-              const sent = await sendTextAsUser(callHtml, {
-                threadId: topicId,
-                replyTo: tgReplyMsgId,
-              });
-              saveTgMapping(sent);
-              return;
-            } catch (userErr) {
-              console.error('[Zalo→TG] Lỗi gửi thông báo cuộc gọi qua User-bot, fallback sang Bot:', userErr);
-            }
-          }
-
-          const sent = await tg.sendMessage(config.telegram.groupId, callHtml, {
-            ...tgBase,
-            parse_mode: 'HTML',
-          });
-          saveTgMapping(sent);
+          await sendHtmlMessageWithFallback(callHtml, { preferUserBot: callEvent.isOutgoing });
           return;
         }
 
@@ -1799,13 +1838,9 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           return;
         }
         const safeTitle = escapeHtml(title);
-        const linkText  = `${groupCaption(bridgeSenderName)}\n<a href="${href}">${safeTitle}</a>`;
-        const sent = await tg.sendMessage(config.telegram.groupId, linkText, {
-          ...tgBase,
-          parse_mode: 'HTML',
-          link_preview_options: { is_disabled: false },
-        });
-        saveTgMapping(sent);
+        const body      = `<a href="${escapeHtml(href)}">${safeTitle}</a>`;
+        const linkText  = isGroupIncoming ? `${groupCaption(bridgeSenderName)}\n${body}` : body;
+        await sendHtmlMessageWithFallback(linkText, { disableWebPreview: false });
         return;
       }
 
@@ -1829,16 +1864,19 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
                   color: { dark: '#000000ff', light: '#ffffffff' },
                 });
                 let caption = `🏦 <b>Tài khoản ngân hàng</b>`;
-                if (info.bankName)      caption += `\nNgân hàng: <b>${info.bankName}</b>`;
-                if (info.accountNumber) caption += `\nSTK: <code>${info.accountNumber}</code>`;
-                if (info.holderName)    caption += `\nChủ TK: <b>${info.holderName}</b>`;
-                const fullCaption = `${groupCaption(bridgeSenderName)}\n${caption}`;
-                const sent = await tg.sendPhoto(
-                  config.telegram.groupId,
-                  { source: qrBuf },
-                  { ...tgBase, caption: fullCaption, parse_mode: 'HTML' },
-                );
-                saveTgMapping(sent);
+                if (info.bankName)      caption += `\nNgân hàng: <b>${escapeHtml(info.bankName)}</b>`;
+                if (info.accountNumber) caption += `\nSTK: <code>${escapeHtml(info.accountNumber)}</code>`;
+                if (info.holderName)    caption += `\nChủ TK: <b>${escapeHtml(info.holderName)}</b>`;
+                const fullCaption = isGroupIncoming
+                  ? `${groupCaption(bridgeSenderName)}\n${caption}`
+                  : caption;
+                const localQrPath = createSharedTempPath('zalo-tg', 'bankcard', '.png');
+                try {
+                  await writeFile(localQrPath, qrBuf);
+                  await sendPhotoWithFallback(localQrPath, fullCaption);
+                } finally {
+                  await cleanTemp(localQrPath).catch(() => undefined);
+                }
                 return;
               }
             }
@@ -1869,13 +1907,9 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           'zinstant.qr':       '📷',
         };
         const icon = ACTION_ICONS[media.action ?? ''] ?? '📋';
-        const body = `${icon} ${label}`;
-        const text = `${groupCaption(bridgeSenderName)}\n${body}`;
-        const sent = await tg.sendMessage(config.telegram.groupId, text, {
-          ...tgBase,
-          parse_mode: 'HTML',
-        });
-        saveTgMapping(sent);
+        const body = `${icon} ${escapeHtml(label)}`;
+        const text = isGroupIncoming ? `${groupCaption(bridgeSenderName)}\n${body}` : body;
+        await sendHtmlMessageWithFallback(text);
         return;
       }
 
@@ -1890,6 +1924,18 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         } catch { /* ignore */ }
 
         if (lat !== undefined && lng !== undefined) {
+          if (msg.isSelf && isUserClientReady()) {
+            try {
+              const sent = await sendLocationAsUser(lat, lng, {
+                threadId: topicId,
+                replyTo: tgReplyMsgId,
+              });
+              saveTgMapping(sent);
+              return;
+            } catch (userErr) {
+              console.error('[Zalo→TG] User-bot sendLocation failed, fallback to bot:', userErr);
+            }
+          }
           // Send as native TG location — shows map preview with Maps button
           const sent = await tg.sendLocation(
             config.telegram.groupId,
@@ -1897,20 +1943,21 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
             lng,
             { ...tgBase } as Parameters<typeof tg.sendLocation>[3],
           );
-          // Send sender name as a follow-up caption since sendLocation has no HTML caption
+          // Send sender name as a follow-up caption in group chats since sendLocation has no HTML caption
+          if (isGroupIncoming) {
             await tg.sendMessage(
               config.telegram.groupId,
               `${groupCaption(bridgeSenderName)}📍 Vị trí`,
               { ...tgBase, parse_mode: 'HTML' },
             );
+          }
           saveTgMapping(sent);
         } else {
           // Fallback: Google Maps link
           const mapsUrl = media.href || '#';
-          const body    = `📍 <a href="${mapsUrl}">Vị trí</a>`;
-          const text    = `${groupCaption(bridgeSenderName)}\n${body}`;
-          const sent    = await tg.sendMessage(config.telegram.groupId, text, { ...tgBase, parse_mode: 'HTML' });
-          saveTgMapping(sent);
+          const body    = `📍 <a href="${escapeHtml(mapsUrl)}">Vị trí</a>`;
+          const text    = isGroupIncoming ? `${groupCaption(bridgeSenderName)}\n${body}` : body;
+          await sendHtmlMessageWithFallback(text);
         }
         return;
       }
@@ -2090,7 +2137,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         }
 
         const lines: string[] = [];
-        if (type === ThreadType.Group) lines.push(groupCaption(bridgeSenderName));
+        if (isGroupIncoming) lines.push(groupCaption(bridgeSenderName));
         lines.push(`🎂 <b>${escapeHtml(ecardTitle)}</b>`);
         if (ecardDesc && ecardDesc !== ecardTitle) lines.push(escapeHtml(ecardDesc));
         if (ecardNotify) lines.push(`<i>${escapeHtml(ecardNotify)}</i>`);
@@ -2099,23 +2146,18 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         // Telegram photo captions stop at 1024 characters; longer reminders go out as text.
         const imgUrl = ecardCaption.replace(/<[^>]+>/g, '').length <= TG_CAPTION_LIMIT ? media.href : undefined;
         if (imgUrl) {
+          let localPath: string | undefined;
           try {
-            const localPath = await downloadToTemp(imgUrl, `ecard_${Date.now()}.png`);
-            const sent = await tg.sendPhoto(
-              config.telegram.groupId,
-              { source: createReadStream(localPath) },
-              { ...tgBase, caption: ecardCaption, parse_mode: 'HTML' },
-            );
-            saveTgMapping(sent);
-            await cleanTemp(localPath);
+            localPath = await downloadToTemp(imgUrl, `ecard_${Date.now()}.png`);
+            await sendPhotoWithFallback(localPath, ecardCaption);
+            return;
           } catch {
-            const sent = await tg.sendMessage(config.telegram.groupId, ecardCaption, { ...tgBase, parse_mode: 'HTML' });
-            saveTgMapping(sent);
+            // fallback to text below
+          } finally {
+            if (localPath) await cleanTemp(localPath).catch(() => undefined);
           }
-        } else {
-          const sent = await tg.sendMessage(config.telegram.groupId, ecardCaption, { ...tgBase, parse_mode: 'HTML' });
-          saveTgMapping(sent);
         }
+        await sendHtmlMessageWithFallback(ecardCaption);
         return;
       }
 
@@ -2202,14 +2244,10 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       }
 
       console.log(`[ZaloHandler] Unhandled msgType="${msgType}" content:`, JSON.stringify(msg.data.content));
-      const fallback = type === ThreadType.Group
-        ? `${groupCaption(bridgeSenderName)}\n<i>[${msgType}]</i>`
-        : `<i>[${msgType}]</i>`;
-      const sentFallback = await tg.sendMessage(config.telegram.groupId, fallback, {
-        ...tgBase,
-        parse_mode: 'HTML',
-      });
-      saveTgMapping(sentFallback);
+      const fallback = isGroupIncoming
+        ? `${groupCaption(bridgeSenderName)}\n<i>[${escapeHtml(msgType)}]</i>`
+        : `<i>[${escapeHtml(msgType)}]</i>`;
+      await sendHtmlMessageWithFallback(fallback);
     } catch (err) {
       // If the TG topic was deleted, clear the stale mapping so the next message
       // from this conversation will trigger topic recreation automatically.
