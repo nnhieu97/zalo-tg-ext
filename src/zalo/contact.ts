@@ -57,6 +57,17 @@ function extractPhoneCandidate(raw: string | undefined): string | undefined {
   return undefined;
 }
 
+function extractNumericUid(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+    return String(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d{6,30}$/.test(trimmed)) return trimmed;
+  }
+  return undefined;
+}
+
 /**
  * Parse a Zalo contact card from either `chat.forward` (msgType 6 / contactUid)
  * or `chat.recommended` (`recommened.user` / bare `https://zalo.me/` card).
@@ -69,9 +80,13 @@ export function parseZaloContactCard(
 ): ZaloContactCard | null {
   const contentObj = asRecord(rawContent);
   const mediaObj = asRecord(media);
-  const paramsObj = asRecord(mediaObj.params ?? contentObj.params);
+  const rawParams = mediaObj.params ?? contentObj.params;
+  const rawDesc = mediaObj.description ?? mediaObj.desc ?? contentObj.description ?? contentObj.desc;
+  const paramsObj = asRecord(rawParams);
+  const descObj = asRecord(rawDesc);
 
   const action = firstNonEmptyString(mediaObj.action, contentObj.action)?.toLowerCase();
+  const isContactAction = action !== undefined && CONTACT_CARD_ACTIONS.has(action);
   const href = firstNonEmptyString(mediaObj.href, contentObj.href);
   const title = firstNonEmptyString(
     mediaObj.title,
@@ -82,9 +97,13 @@ export function parseZaloContactCard(
     paramsObj.zaloName,
     paramsObj.name,
     paramsObj.fullName,
+    descObj.contactName,
+    descObj.displayName,
+    descObj.name,
   );
-  const desc = firstNonEmptyString(mediaObj.description, mediaObj.desc, contentObj.description, contentObj.desc);
+  const descText = Object.keys(descObj).length === 0 ? firstNonEmptyString(rawDesc) : undefined;
 
+  const isBareHome = isBareZaloHomeUrl(href);
   const uid = firstNonEmptyString(
     contentObj.contactUid,
     mediaObj.contactUid,
@@ -92,7 +111,12 @@ export function parseZaloContactCard(
     paramsObj.uid,
     paramsObj.userId,
     paramsObj.user_id,
-    action && CONTACT_CARD_ACTIONS.has(action) ? paramsObj.id : undefined,
+    descObj.contactUid,
+    descObj.uid,
+    descObj.userId,
+    descObj.user_id,
+    isContactAction ? paramsObj.id : undefined,
+    (isContactAction || isBareHome) ? extractNumericUid(rawParams) : undefined,
   );
   const phone = firstNonEmptyString(
     contentObj.phone,
@@ -105,7 +129,13 @@ export function parseZaloContactCard(
     paramsObj.mobile,
     paramsObj.tel,
     paramsObj.sdt,
-    extractPhoneCandidate(desc),
+    descObj.phone,
+    descObj.phoneNumber,
+    descObj.phone_number,
+    descObj.mobile,
+    descObj.tel,
+    descObj.sdt,
+    extractPhoneCandidate(descText),
   );
   const qrUrl = firstNonEmptyString(
     contentObj.qrCodeUrl,
@@ -116,20 +146,27 @@ export function parseZaloContactCard(
     paramsObj.qr_url,
     paramsObj.qrcodeUrl,
     paramsObj.qr,
+    descObj.qrCodeUrl,
+    descObj.qr_code_url,
+    descObj.qrUrl,
+    descObj.qr_url,
+    descObj.qrcodeUrl,
+    descObj.qr,
   );
 
-  const isChatForwardContact = msgType === ZALO_MSG_TYPES.CONTACT || Boolean(firstNonEmptyString(contentObj.contactUid, mediaObj.contactUid));
+  const isChatForwardContact = msgType === ZALO_MSG_TYPES.CONTACT
+    || Boolean(firstNonEmptyString(contentObj.contactUid, mediaObj.contactUid));
   const isRecommendedContact = msgType === ZALO_MSG_TYPES.LINK && (
-    (action !== undefined && CONTACT_CARD_ACTIONS.has(action))
+    isContactAction
     || Boolean(paramsObj.contactUid)
     || Boolean(qrUrl)
     || Boolean(phone)
-    || (isBareZaloHomeUrl(href) && (Boolean(title) || Object.keys(paramsObj).length > 0))
+    || (isBareHome && (Boolean(title) || Boolean(uid) || Object.keys(paramsObj).length > 0))
   );
 
   if (!isChatForwardContact && !isRecommendedContact) return null;
 
-  const profileUrl = href && !isBareZaloHomeUrl(href) ? href : undefined;
+  const profileUrl = href && !isBareHome ? href : undefined;
   return {
     ...(uid ? { uid } : {}),
     ...(title ? { name: title } : {}),

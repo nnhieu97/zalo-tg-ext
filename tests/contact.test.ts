@@ -72,6 +72,48 @@ test('parseZaloContactCard parses chat.recommended recommened.user and bare zalo
   });
 });
 
+test('parseZaloContactCard parses live Zalo recommened.user payloads with JSON description and numeric UID params', () => {
+  const withoutPhone = {
+    title: 'Ánh',
+    description: '{"qrCodeUrl":"https://qr-talk.zdn.vn/12/496042099/ffdafca0c6ef2fb176fe.jpg"}',
+    href: 'https://zalo.me',
+    thumb: 'https://s160-26-ava-talk.zadn.vn/15/56ac7f81a208f2d17b64c133024a0968.jpg',
+    childnumber: 0,
+    action: 'recommened.user',
+    params: '7486074910019653757',
+    type: '',
+  };
+
+  assert.deepEqual(parseZaloContactCard(ZALO_MSG_TYPES.LINK, withoutPhone, withoutPhone), {
+    uid: '7486074910019653757',
+    name: 'Ánh',
+    qrUrl: 'https://qr-talk.zdn.vn/12/496042099/ffdafca0c6ef2fb176fe.jpg',
+  });
+
+  const withPhone = {
+    title: 'Tran Duc An',
+    description: '{"phone":"+84914898965","qrCodeUrl":"https://qr-talk.zdn.vn/9/71255864/6c7b9087b6ca5f9406db.jpg"}',
+    href: 'https://zalo.me',
+    thumb: 'https://s160-26-ava-talk.zadn.vn/9/ebc236a52bc159e505a0823d9c48ec4d.jpg',
+    childnumber: 0,
+    action: 'recommened.user',
+    params: '322852252927912933',
+    type: '',
+  };
+
+  const parsedWithPhone = parseZaloContactCard(ZALO_MSG_TYPES.LINK, withPhone, withPhone);
+  assert.deepEqual(parsedWithPhone, {
+    uid: '322852252927912933',
+    name: 'Tran Duc An',
+    phone: '+84914898965',
+    qrUrl: 'https://qr-talk.zdn.vn/9/71255864/6c7b9087b6ca5f9406db.jpg',
+  });
+  assert.equal(
+    formatZaloContactCardHtml(parsedWithPhone!),
+    '👤 <b>Danh thiếp</b>\nTên: <b>Tran Duc An</b>\nSĐT: <code>+84914898965</code>\nZalo ID: <code>322852252927912933</code>',
+  );
+});
+
 test('parseZaloContactCard does not misclassify normal web links or group invite links', () => {
   assert.equal(
     parseZaloContactCard(

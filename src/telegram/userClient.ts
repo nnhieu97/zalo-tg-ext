@@ -383,6 +383,19 @@ async function sendSingleAsUser(
     });
 }
 
+/**
+ * mtcute's `html()` follows HTML whitespace rules and collapses plain `\n`
+ * outside `<pre>` blocks into spaces. Convert newlines to `<br>` outside `<pre>`
+ * so multi-line messages and captions keep Bot-API-compatible line breaks.
+ */
+function toMtcuteHtml(text: string) {
+    const normalized = text
+        .split(/(<pre(?:\s[^>]*)?>[\s\S]*?<\/pre>)/gi)
+        .map((part, i) => (i % 2 === 1 ? part : part.replace(/\r?\n/g, '<br>')))
+        .join('');
+    return html(normalized);
+}
+
 export async function sendTextAsUser(
     text: string,
     options: UserSendOptions,
@@ -390,7 +403,7 @@ export async function sendTextAsUser(
     return sendSingleAsUser(options.threadId, client =>
         client.sendText(
             config.telegram.groupId,
-            html(text),
+            toMtcuteHtml(text),
             {
                 threadId: options.threadId,
                 replyTo: options.replyTo,
@@ -411,7 +424,7 @@ export async function sendPhotoAsUser(
         client.sendMedia(
             config.telegram.groupId,
             InputMedia.photo(uploaded, {
-                caption: options.caption ? html(options.caption) : undefined,
+                caption: options.caption ? toMtcuteHtml(options.caption) : undefined,
             }),
             {
                 threadId: options.threadId,
@@ -433,7 +446,7 @@ export async function sendMediaGroupAsUser(
             const fileName = path.extname(base) ? base : `${base}.jpg`;
             const uploaded = await uploadLocalFile(client, item.localPath, fileName, true);
             return InputMedia.photo(uploaded, {
-                caption: item.caption ? html(item.caption) : undefined,
+                caption: item.caption ? toMtcuteHtml(item.caption) : undefined,
             });
         }),
     );
@@ -468,7 +481,7 @@ export async function sendVideoAsUser(
             InputMedia.video(uploaded, {
                 fileName,
                 supportsStreaming: true,
-                caption: options.caption ? html(options.caption) : undefined,
+                caption: options.caption ? toMtcuteHtml(options.caption) : undefined,
             }),
             {
                 threadId: options.threadId,
@@ -489,7 +502,7 @@ export async function sendVoiceAsUser(
         client.sendMedia(
             config.telegram.groupId,
             InputMedia.voice(uploaded, {
-                caption: options.caption ? html(options.caption) : undefined,
+                caption: options.caption ? toMtcuteHtml(options.caption) : undefined,
             }),
             {
                 threadId: options.threadId,
@@ -511,7 +524,7 @@ export async function sendAnimationAsUser(
             config.telegram.groupId,
             InputMedia.animation(uploaded, {
                 fileName,
-                caption: options.caption ? html(options.caption) : undefined,
+                caption: options.caption ? toMtcuteHtml(options.caption) : undefined,
             }),
             {
                 threadId: options.threadId,
@@ -533,7 +546,7 @@ export async function sendFileAsUser(
             config.telegram.groupId,
             InputMedia.document(uploaded, {
                 fileName,
-                caption: options.caption ? html(options.caption) : undefined,
+                caption: options.caption ? toMtcuteHtml(options.caption) : undefined,
             }),
             {
                 threadId: options.threadId,

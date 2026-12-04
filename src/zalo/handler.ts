@@ -1734,7 +1734,8 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
             );
             saveTgMapping(sent);
             return;
-          } catch {
+          } catch (qrErr) {
+            console.warn('[Zalo→TG] ContactCard QR download/send failed, fallback to text:', qrErr);
             await sendTextFallback();
             return;
           } finally {
