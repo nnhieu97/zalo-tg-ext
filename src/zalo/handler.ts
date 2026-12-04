@@ -1915,20 +1915,23 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
 
       // ── 10. Location ───────────────────────────────────────────────────────
       if (msgType === ZALO_MSG_TYPES.LOCATION) {
-        let lat: number | undefined;
-        let lng: number | undefined;
-        try {
-          const p = JSON.parse(media.params ?? '{}') as { latitude?: number; longitude?: number };
-          lat = p.latitude;
-          lng = p.longitude;
-        } catch { /* ignore */ }
+        console.log(`[Zalo→TG] Location: ${JSON.stringify(msg.data.content)}`);
+        let p: { latitude?: number; longitude?: number; title?: string; locationName?: string; name?: string; address?: string } = {};
+        try { p = JSON.parse(media.params ?? '{}'); } catch { /* ignore */ }
+        const lat = p.latitude !== undefined ? Number(p.latitude) : undefined;
+        const lng = p.longitude !== undefined ? Number(p.longitude) : undefined;
+        const rawAddr = (media.description || p.address || '').trim();
+        const locTitle = (media.title || p.title || p.locationName || p.name || rawAddr || '').trim();
+        const locAddress = (rawAddr && rawAddr !== locTitle ? rawAddr : '')
+          || (locTitle && lat !== undefined && lng !== undefined ? `${lat.toFixed(6)}, ${lng.toFixed(6)}` : '');
 
-        if (lat !== undefined && lng !== undefined) {
+        if (lat !== undefined && lng !== undefined && Number.isFinite(lat) && Number.isFinite(lng)) {
           if (msg.isSelf && isUserClientReady()) {
             try {
               const sent = await sendLocationAsUser(lat, lng, {
                 threadId: topicId,
                 replyTo: tgReplyMsgId,
+                ...(locTitle && locAddress ? { title: locTitle, address: locAddress } : {}),
               });
               saveTgMapping(sent);
               return;
@@ -1936,18 +1939,15 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
               console.error('[Zalo→TG] User-bot sendLocation failed, fallback to bot:', userErr);
             }
           }
-          // Send as native TG location — shows map preview with Maps button
-          const sent = await tg.sendLocation(
-            config.telegram.groupId,
-            lat,
-            lng,
-            { ...tgBase } as Parameters<typeof tg.sendLocation>[3],
-          );
+          const sent = (locTitle && locAddress)
+            ? await tg.sendVenue(config.telegram.groupId, lat, lng, locTitle, locAddress, tgBase as Parameters<typeof tg.sendVenue>[5])
+              .catch(() => tg.sendLocation(config.telegram.groupId, lat, lng, tgBase as Parameters<typeof tg.sendLocation>[3]))
+            : await tg.sendLocation(config.telegram.groupId, lat, lng, tgBase as Parameters<typeof tg.sendLocation>[3]);
           // Send sender name as a follow-up caption in group chats since sendLocation has no HTML caption
           if (isGroupIncoming) {
             await tg.sendMessage(
               config.telegram.groupId,
-              `${groupCaption(bridgeSenderName)}📍 Vị trí`,
+              `${groupCaption(bridgeSenderName)}📍 ${escapeHtml(locTitle || 'Vị trí')}`,
               { ...tgBase, parse_mode: 'HTML' },
             );
           }
@@ -1955,7 +1955,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         } else {
           // Fallback: Google Maps link
           const mapsUrl = media.href || '#';
-          const body    = `📍 <a href="${escapeHtml(mapsUrl)}">Vị trí</a>`;
+          const body    = `📍 <a href="${escapeHtml(mapsUrl)}">${escapeHtml(locTitle || 'Vị trí')}</a>`;
           const text    = isGroupIncoming ? `${groupCaption(bridgeSenderName)}\n${body}` : body;
           await sendHtmlMessageWithFallback(text);
         }

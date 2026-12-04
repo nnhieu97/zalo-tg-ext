@@ -339,6 +339,8 @@ export interface UserSendOptions {
     replyTo?: number;
     caption?: string;
     fileName?: string;
+    title?: string;
+    address?: string;
 }
 
 /**
@@ -581,10 +583,18 @@ export async function sendLocationAsUser(
     longitude: number,
     options: UserSendOptions,
 ): Promise<Message> {
+    const media = options.title && options.address
+        ? InputMedia.venue({
+            latitude,
+            longitude,
+            title: options.title,
+            address: options.address,
+        })
+        : InputMedia.geo(latitude, longitude);
     return sendSingleAsUser(options.threadId, client =>
         client.sendMedia(
             config.telegram.groupId,
-            InputMedia.geo(latitude, longitude),
+            media,
             {
                 threadId: options.threadId,
                 replyTo: options.replyTo,
