@@ -16,7 +16,7 @@ test('parseZaloCallEvent distinguishes all outgoing 1-1 misscall reasons and vid
     { params: { duration: 0, reason: 4, isCaller: 1, calltype: 0 }, expected: '📞 Bạn đã hủy cuộc gọi thoại' },
     { params: { duration: 0, reason: 3, isCaller: 1, calltype: 0 }, expected: '📞 Người nhận từ chối cuộc gọi thoại' },
     { params: { duration: 0, reason: 1, isCaller: 1, calltype: 0 }, expected: '📞 Cuộc gọi thoại Người nhận bận' },
-    { params: { duration: 0, reason: 2, isCaller: 1, calltype: 0 }, expected: '📞 Cuộc gọi thoại đi 0 giây' },
+    { params: { duration: 0, reason: 2, isCaller: 1, calltype: 0 }, expected: '📞 Cuộc gọi thoại đi (0 giây)' },
     { params: { duration: 0, reason: 0, isCaller: 1, calltype: 0 }, expected: '📞 Người nhận không liên lạc được' },
     { params: { duration: 0, reason: 0, isCaller: 1, calltype: 1 }, expected: '📹 Người nhận không liên lạc được' },
     { params: { duration: 0, reason: 4, isCaller: 1, calltype: 1 }, expected: '📹 Bạn đã hủy cuộc gọi video' },
@@ -32,7 +32,7 @@ test('parseZaloCallEvent distinguishes all outgoing 1-1 misscall reasons and vid
   // Fallback to msg.isSelf when isCaller is absent
   const fallbackOutgoing = parseZaloCallEvent('recommened.misscall', '{}', true);
   assert.equal(fallbackOutgoing?.isOutgoing, true);
-  assert.equal(formatZaloCallText(fallbackOutgoing!), '📞 Cuộc gọi thoại đi 0 giây');
+  assert.equal(formatZaloCallText(fallbackOutgoing!), '📞 Cuộc gọi thoại đi (0 giây)');
 });
 
 test('parseZaloCallEvent distinguishes all incoming 1-1 misscall reasons', () => {
@@ -65,21 +65,21 @@ test('parseZaloCallEvent parses answered calls (calltime) with concise duration 
     durationSec: 2,
     reason: undefined,
   });
-  assert.equal(formatZaloCallText(incomingVoice!), '📞 Cuộc gọi thoại đến 2 giây');
+  assert.equal(formatZaloCallText(incomingVoice!), '📞 Cuộc gọi thoại đến (2 giây)');
 
   const outgoingVoice = parseZaloCallEvent(
     'recommened.calltime',
-    JSON.stringify({ duration: 4, isCaller: 1, calltype: 0 }),
+    JSON.stringify({ duration: 35, isCaller: 1, calltype: 0 }),
     true,
   );
-  assert.equal(formatZaloCallText(outgoingVoice!), '📞 Cuộc gọi thoại đi 4 giây');
+  assert.equal(formatZaloCallText(outgoingVoice!), '📞 Cuộc gọi thoại đi (35 giây)');
 
   const outgoingVideoMinutes = parseZaloCallEvent(
     'recommened.calltime',
     JSON.stringify({ duration: 125, isCaller: 1, calltype: 1 }),
     true,
   );
-  assert.equal(formatZaloCallText(outgoingVideoMinutes!), '📹 Cuộc gọi video đi 2 phút 5 giây');
+  assert.equal(formatZaloCallText(outgoingVideoMinutes!), '📹 Cuộc gọi video đi (2 phút 5 giây)');
 
   const noDurationAnswered = parseZaloCallEvent('recommened.calltime', 'bad-json', false);
   assert.equal(formatZaloCallText(noDurationAnswered!), '📞 Cuộc gọi thoại đến');
@@ -98,7 +98,7 @@ test('parseZaloCallEvent handles group calls and spelled-variant actions', () =>
     durationSec: 70,
     reason: undefined,
   });
-  assert.equal(formatZaloCallText(groupVideo!), '📹 Cuộc gọi video nhóm 1 phút 10 giây');
+  assert.equal(formatZaloCallText(groupVideo!), '📹 Cuộc gọi video nhóm (1 phút 10 giây)');
 
   const groupZeroDuration = parseZaloCallEvent('recommended.groupcall', JSON.stringify({ duration: 0 }), true);
   assert.equal(formatZaloCallText(groupZeroDuration!), '📞 Cuộc gọi nhóm');

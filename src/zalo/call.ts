@@ -120,7 +120,7 @@ export function formatZaloCallText(event: ZaloCallEvent): string {
   if (event.kind === 'group') {
     const base = event.isVideo ? 'Cuộc gọi video nhóm' : 'Cuộc gọi nhóm';
     const text = event.durationSec !== undefined && event.durationSec > 0
-      ? `${base} ${formatCallDuration(event.durationSec)}`
+      ? `${base} (${formatCallDuration(event.durationSec)})`
       : base;
     return `${icon} ${text}`;
   }
@@ -130,7 +130,7 @@ export function formatZaloCallText(event: ZaloCallEvent): string {
       const byReason = event.reason !== undefined ? OUTGOING_MISSED_BY_REASON[event.reason] : undefined;
       const text = byReason
         ? byReason(mediaLabel)
-        : `Cuộc gọi ${mediaLabel} đi ${formatCallDuration(event.durationSec ?? 0)}`;
+        : `Cuộc gọi ${mediaLabel} đi (${formatCallDuration(event.durationSec ?? 0)})`;
       return `${icon} ${text}`;
     }
 
@@ -142,7 +142,7 @@ export function formatZaloCallText(event: ZaloCallEvent): string {
   const directionLabel = event.isOutgoing ? 'đi' : 'đến';
   const base = `Cuộc gọi ${mediaLabel} ${directionLabel}`;
   const text = event.durationSec !== undefined
-    ? `${base} ${formatCallDuration(event.durationSec)}`
+    ? `${base} (${formatCallDuration(event.durationSec)})`
     : base;
   return `${icon} ${text}`;
 }
