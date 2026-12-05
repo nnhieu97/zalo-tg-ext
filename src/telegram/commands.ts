@@ -875,13 +875,15 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
 
   // /update
   dp.onNewMessage(filters.command('update'), async (msg) => {
-    if (msg.chat.id !== config.telegram.groupId) return;
-    const topicId = getTopicId(msg);
+    const isPrivate = msg.chat.type === 'user';
+    const isFromGroup = msg.chat.id === config.telegram.groupId;
+    if (!isPrivate && !isFromGroup) return;
     if (!await requireTelegramOperator(msg, 'kiểm tra cập nhật')) return;
-    console.log(`[Telegram] /update requested by user=${msg.sender.id}`);
-    const found = await triggerUpdateCheck(topicId);
+    const topicId = isFromGroup ? getTopicId(msg) : undefined;
+    console.log(`[Telegram] /update requested by user=${msg.sender.id} chat=${msg.chat.id}`);
+    const found = await triggerUpdateCheck(topicId, msg.chat.id);
     if (!found) {
-      await sendBotHtml(config.telegram.groupId, '✅ Bridge đã ở phiên bản mới nhất.', { replyTo: topicId });
+      await sendBotHtml(msg.chat.id, '✅ Bridge đã ở phiên bản mới nhất.', { replyTo: topicId });
     }
   });
 

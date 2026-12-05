@@ -169,8 +169,10 @@ async function main(): Promise<void> {
     process.exit(exitCode);
   });
 
-  process.once('SIGINT',  () => { void requestShutdown('Received SIGINT', 0); });
-  process.once('SIGTERM', () => { void requestShutdown('Received SIGTERM', 0); });
+  // Keep handlers attached across repeated Ctrl+C / SIGTERM so a second signal
+  // during async drain cannot terminate Node with exit code 130 mid-cleanup.
+  process.on('SIGINT',  () => { void requestShutdown('Received SIGINT', 0); });
+  process.on('SIGTERM', () => { void requestShutdown('Received SIGTERM', 0); });
 
   terminal.status('bridge', 'starting services…', 'info');
 

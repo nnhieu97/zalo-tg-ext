@@ -26,6 +26,10 @@ while true; do
   node --disable-warning=DEP0205 dist/index.js
   EXIT_CODE=$?
   trap - INT TERM
+  # Safety net: restore TTY echo & canonical mode even if Node was killed abruptly
+  if [ -t 0 ]; then
+    stty echo icanon >/dev/null 2>&1 || true
+  fi
 
   if [ "$SIGNALLED" = "1" ] && [ "$EXIT_CODE" -ne 42 ] && [ "$EXIT_CODE" -ne 43 ]; then
     warn "bridge exited with code $EXIT_CODE · stopping"

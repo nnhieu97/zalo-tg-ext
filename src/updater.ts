@@ -52,8 +52,14 @@ function getChangelog(branch: string): string {
 }
 
 export function registerUpdaterCallbacks(dp: Dispatcher): void {
+  const isAuthorizedUpdateCallback = async (upd: Parameters<Parameters<Dispatcher['onCallbackQuery']>[1]>[0]) => {
+    const inGroup = upd.chat.id === config.telegram.groupId;
+    const inPrivate = upd.chat.type === 'user';
+    return (inGroup || inPrivate) && await isTelegramGroupAdmin(upd.user.id, upd.client);
+  };
+
   dp.onCallbackQuery(filters.equals('upd:skip'), async (upd) => {
-    if (upd.chat.id !== config.telegram.groupId || !(await isTelegramGroupAdmin(upd.user.id, upd.client))) {
+    if (!await isAuthorizedUpdateCallback(upd)) {
       await upd.answer({ text: '⛔ Chỉ admin Telegram mới có thể thao tác.', alert: true }).catch(() => undefined);
       return;
     }
@@ -62,7 +68,7 @@ export function registerUpdaterCallbacks(dp: Dispatcher): void {
   });
 
   dp.onCallbackQuery(filters.equals('upd:confirm'), async (upd) => {
-    if (upd.chat.id !== config.telegram.groupId || !(await isTelegramGroupAdmin(upd.user.id, upd.client))) {
+    if (!await isAuthorizedUpdateCallback(upd)) {
       await upd.answer({ text: '⛔ Chỉ admin Telegram mới có thể cập nhật.', alert: true }).catch(() => undefined);
       return;
     }
@@ -122,8 +128,13 @@ export function startUpdateChecker(): void {
   setInterval(() => { void autoCheck(); }, 10 * 60_000);
 }
 
-/** Send update notification with inline buttons to the configured group. */
-async function sendUpdateNotification(commit: string, branch: string, threadId?: number): Promise<void> {
+/** Send update notification with inline buttons to the configured group or admin DM. */
+async function sendUpdateNotification(
+  commit: string,
+  branch: string,
+  threadId?: number,
+  chatId = config.telegram.groupId,
+): Promise<void> {
   _notifiedCommit = commit;
   const changelog = getChangelog(branch);
   const body = changelog
@@ -132,7 +143,7 @@ async function sendUpdateNotification(commit: string, branch: string, threadId?:
   try {
     await sendHtmlText(
       getBotClient(),
-      config.telegram.groupId,
+      chatId,
       `🔔 <b>Có bản cập nhật mới trên nhánh <code>${escapeHtml(branch)}</code>!</b> (<code>${commit}</code>)\n\n${body}`,
       {
         ...(threadId ? { threadId } : {}),
@@ -152,10 +163,13 @@ async function sendUpdateNotification(commit: string, branch: string, threadId?:
  * Manual trigger — call from /update command.
  * Returns true if a new update was found and notified.
  */
-export async function triggerUpdateCheck(threadId?: number): Promise<boolean> {
+export async function triggerUpdateCheck(
+  threadId?: number,
+  chatId = config.telegram.groupId,
+): Promise<boolean> {
   const { branch, commit } = getNewCommit();
   console.log(`[Updater] Manual check (branch=${branch}): ${commit ? `new commit ${commit}` : 'up to date'}`);
   if (!commit) return false;
-  await sendUpdateNotification(commit, branch, threadId);
+  await sendUpdateNotification(commit, branch, threadId, chatId);
   return true;
 }
