@@ -9,7 +9,7 @@ import {
 } from './telegram/botClient.js';
 import { setupTelegramHandler } from './telegram/handler.js';
 import { sendHtmlText } from './telegram/mediaSender.js';
-import { initUserClient } from './telegram/userClient.js';
+import { initUserClient, stopUserClient } from './telegram/userClient.js';
 import { config } from './config.js';
 import { startUpdateChecker } from './updater.js';
 import { store, userCache } from './store.js';
@@ -155,10 +155,17 @@ async function main(): Promise<void> {
       _reconnectTimer = null;
     }
     try { _activeZaloApi?.listener.stop(); } catch { /* ignore */ }
-    try { await stopBotClient(); } catch { /* bot may not have started yet */ }
-    // Let debounced msg/user-cache persistence finish before process exit.
-    await new Promise(r => setTimeout(r, 2500));
-    await outro;
+    // Bound MTProto disconnect + debounced cache persistence so a stuck socket
+    // or pending FloodWait can never stall shutdown past 2.5 s.
+    await Promise.race([
+      Promise.allSettled([
+        stopBotClient(),
+        stopUserClient(),
+        new Promise((r) => setTimeout(r, 1500)),
+      ]),
+      new Promise((r) => setTimeout(r, 2500)),
+    ]);
+    await Promise.race([outro, new Promise((r) => setTimeout(r, 2000))]);
     process.exit(exitCode);
   });
 

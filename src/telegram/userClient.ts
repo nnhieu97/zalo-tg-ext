@@ -67,6 +67,15 @@ export function getUserSelfId(): number | null {
     return _userSelfId;
 }
 
+export async function stopUserClient(): Promise<void> {
+    if (!_userClient) return;
+    const client = _userClient;
+    _userClient = null;
+    _userSelfId = null;
+    _groupInputPeer = null;
+    await client.destroy();
+}
+
 /**
  * Khởi tạo client User-bot (mtcute MTProto).
  * Sử dụng MemoryStorage + String Session file để hoạt động thuần túy trên JavaScript/TypeScript,
