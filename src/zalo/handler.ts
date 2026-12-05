@@ -6,7 +6,7 @@ import QRCode from 'qrcode';
 
 import type { ZaloAPI, ZaloMessage, ZaloMediaContent, ZaloGroupInfoResponse } from './types.js';
 import { appGetGroupInfo, appGetGroupMembersInfo } from './appApi.js';
-import { extractReactionTargetMsgIds } from './reaction.js';
+import { extractReactionTargetMsgIds, resolveNativeTelegramReactionPlan } from './reaction.js';
 import { fetchEcardReminderTitle, parseEcardReminderRef } from './reminder.js';
 import { formatZaloCallText, parseZaloCallEvent } from './call.js';
 import { formatZaloContactCardHtml, parseZaloContactCard, type ZaloContactCard } from './contact.js';
@@ -32,7 +32,7 @@ import { downloadToTemp, downloadToTempFromCandidates, cleanTemp, convertSpriteS
 import { createSharedTempPath } from '../utils/sharedTemp.js';
 import { applyZaloMarkupHtml, formatGroupMsgHtml, formatGroupMsg, groupCaption, topicName, truncate, escapeHtml } from '../utils/format.js';
 import type { ZaloStyle } from '../utils/format.js';
-import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, reactionSummaryStore, reactionEventDedupeStore, aliasCache, friendsCache, recentlyRecalledMsgIds, recallNotifiedStore, type ZaloQuoteData } from '../store.js';
+import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, tgReactionEchoStore, reactionSummaryStore, reactionEventDedupeStore, aliasCache, friendsCache, recentlyRecalledMsgIds, recallNotifiedStore, type ZaloQuoteData } from '../store.js';
 import { tgQueue } from '../utils/tgQueue.js';
 import { zaloApiWithRetry } from '../utils/zaloRetry.js';
 import {
@@ -45,6 +45,7 @@ import {
 import { maybeAutoReply } from './autoReply.js';
 import { initTopicsBackupAndRestore } from './topicsBackup.js';
 import {
+  getUserClient,
   isUserClientReady,
   sendViaUserClient,
   markTopicUnmutedInCache,
@@ -2164,10 +2165,8 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
     try {
       const data = reaction?.data;
       const rIcon: string = data?.content?.rIcon ?? '';
+      const isRemove = !rIcon;
       const emoji = REACTION_EMOJI[rIcon] ?? rIcon;
-
-      // If empty reaction icon → user removed reaction; skip notification
-      if (!rIcon) return;
 
       const targetMsgIds = extractReactionTargetMsgIds(data);
       if (targetMsgIds.length === 0) return;
@@ -2175,7 +2174,9 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       const zaloId = String(reaction?.threadId ?? data?.idTo ?? "");
       if (!zaloId) return;
 
+      const ownUid = String(api.getOwnId?.() ?? '').trim();
       const actorUid = typeof data?.uidFrom === 'string' ? data.uidFrom.trim() : '';
+      const isSelfReaction = Boolean(reaction?.isSelf) || Boolean(ownUid && actorUid && actorUid === ownUid);
       const rawName = typeof data?.dName === 'string' ? data.dName.trim() : '';
       // Server-generated id unique per reaction action: repeated identical taps
       // (same person dropping ❤️ several times) are counted, while re-emits of
@@ -2194,7 +2195,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         return;
       }
 
-      if (reaction?.isSelf && targetMsgIds.some(msgId => reactionEchoStore.consume(zaloId, msgId, rIcon))) {
+      if (isSelfReaction && targetMsgIds.some(msgId => reactionEchoStore.consume(zaloId, msgId, rIcon))) {
         console.log(`[ZaloHandler] Reaction: skip bridge echo for ${zaloId}/${targetMsgIds.join('|')}/${rIcon}`);
         return;
       }
@@ -2219,38 +2220,62 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         return;
       }
 
-      // In 1-1 DMs, attach the reaction directly onto the Telegram message
-      // (clean, no reply) — there's only one possible reactor, so no name is
-      // needed. A bot reaction shows as the bot and Telegram can only hold one
-      // reaction per message, which is fine for a single peer but would collapse
-      // distinct reactions in a group; so groups always fall through to the
-      // named summary reply below, which can tell multiple reactors apart.
-      // The bot's own reactions don't generate message_reaction updates, so this
-      // can't echo back to Zalo. Unmappable/rejected icons also fall through.
-      // ZALO_DM_NATIVE_REACTION=0 opts out of native DM reactions and always
-      // uses the named summary reply (issue #65).
-      const tgReaction = ZALO_TO_TG_REACTION[rIcon];
-      if (type === 0 && tgReaction && config.zalo.dmNativeReaction) {
-        try {
-          await tgQueue(() =>
-            getBotClient().sendReaction({
-              chatId: config.telegram.groupId,
-              message: tgMsgId,
-              emoji: tgReaction,
-            }),
-          );
-          return; // shown natively on the message — no reply message
-        } catch (err) {
-          const m = err instanceof Error ? err.message : String(err);
-          console.warn(`[ZaloHandler] Native reaction "${tgReaction}" rejected, using summary reply: ${m}`);
-          // fall through to the named summary reply
+      // Native Telegram reactions:
+      // - Self reactions (`isSelfReaction`) use the User-bot client when ready so
+      //   they appear from the user themselves rather than the peer's bot account,
+      //   and never fall back to the Bot client for native reactions.
+      // - Peer reactions in 1-1 DMs (`type === 0`) use the Bot client natively
+      //   (including clearing via `emoji: null` when `rIcon === ''`).
+      // - Group peer reactions, unmapped icons, and unavailable User-bot adds
+      //   fall through to the named summary reply; unmapped removals skip cleanly.
+      const plan = resolveNativeTelegramReactionPlan({
+        threadType: type,
+        isSelfReaction,
+        rIcon,
+        tgReaction: ZALO_TO_TG_REACTION[rIcon],
+        dmNativeReaction: config.zalo.dmNativeReaction,
+        userClientReady: isUserClientReady(),
+      });
+
+      if (plan.action === 'skip') return;
+
+      if (plan.action === 'send') {
+        const client = plan.actor === 'user' ? getUserClient() : getBotClient();
+        if (client) {
+          const echoEmoji = plan.emoji ?? '';
+          if (plan.actor === 'user') {
+            tgReactionEchoStore.mark(config.telegram.groupId, tgMsgId, echoEmoji);
+          }
+          try {
+            await tgQueue(() =>
+              client.sendReaction({
+                chatId: config.telegram.groupId,
+                message: tgMsgId,
+                emoji: plan.emoji,
+              }),
+            );
+            return; // shown/cleared natively on the message — no reply message
+          } catch (err) {
+            if (plan.actor === 'user') {
+              tgReactionEchoStore.cancel(config.telegram.groupId, tgMsgId, echoEmoji);
+            }
+            const m = err instanceof Error ? err.message : String(err);
+            if (isRemove) {
+              console.warn(`[ZaloHandler] Native reaction removal (${plan.actor}) failed: ${m}`);
+              return;
+            }
+            console.warn(`[ZaloHandler] Native reaction "${plan.emoji}" (${plan.actor}) rejected, using summary reply: ${m}`);
+            // fall through to the named summary reply
+          }
+        } else if (isRemove) {
+          return;
         }
       }
 
       const actorName = await resolveUserDisplayName(
         api,
         actorUid || undefined,
-        rawName || 'ai đó',
+        rawName || (isSelfReaction ? 'Bạn' : 'ai đó'),
         type === 1 ? zaloId : undefined,
       );
 

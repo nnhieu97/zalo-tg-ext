@@ -1054,51 +1054,95 @@ export const reactionSummaryStore = {
 };
 
 const REACTION_ECHO_TTL_MS = 8_000;
-const _pendingReactionEchoes = new Map<string, { count: number; ts: number }>();
+
+interface PendingReactionEcho {
+  count: number;
+  ts: number;
+}
+
+function createReactionEchoTracker() {
+  const pending = new Map<string, PendingReactionEcho>();
+
+  function prune(now = Date.now()): void {
+    for (const [key, entry] of pending.entries()) {
+      if (now - entry.ts > REACTION_ECHO_TTL_MS) pending.delete(key);
+    }
+  }
+
+  function decrement(key: string): void {
+    const entry = pending.get(key);
+    if (!entry) return;
+    if (entry.count <= 1) {
+      pending.delete(key);
+      return;
+    }
+    pending.set(key, { ...entry, count: entry.count - 1 });
+  }
+
+  return {
+    mark(key: string): void {
+      const now = Date.now();
+      prune(now);
+      const existing = pending.get(key);
+      pending.set(key, { count: (existing?.count ?? 0) + 1, ts: now });
+    },
+
+    consume(key: string): boolean {
+      const now = Date.now();
+      prune(now);
+      const entry = pending.get(key);
+      if (!entry) return false;
+      decrement(key);
+      return true;
+    },
+
+    cancel(key: string): void {
+      prune();
+      decrement(key);
+    },
+  };
+}
+
+const _zaloReactionEchoes = createReactionEchoTracker();
+const _tgReactionEchoes = createReactionEchoTracker();
 
 function reactionEchoKey(zaloId: string, targetMsgId: string, icon: string): string {
   return `${zaloId}::${targetMsgId}::${icon}`;
 }
 
-function prunePendingReactionEchoes(now = Date.now()): void {
-  for (const [key, entry] of _pendingReactionEchoes.entries()) {
-    if (now - entry.ts > REACTION_ECHO_TTL_MS) _pendingReactionEchoes.delete(key);
-  }
+export function normalizeTgReactionEmoji(emoji: string): string {
+  return emoji.replace(/\uFE0F/g, '').trim();
 }
 
-function decrementPendingReactionEcho(key: string): void {
-  const entry = _pendingReactionEchoes.get(key);
-  if (!entry) return;
-  if (entry.count <= 1) {
-    _pendingReactionEchoes.delete(key);
-    return;
-  }
-  _pendingReactionEchoes.set(key, { ...entry, count: entry.count - 1 });
+function tgReactionEchoKey(chatId: number, messageId: number, emoji: string): string {
+  return `${chatId}::${messageId}::${normalizeTgReactionEmoji(emoji)}`;
 }
 
 export const reactionEchoStore = {
   mark(zaloId: string, targetMsgId: string, icon: string): void {
-    const now = Date.now();
-    prunePendingReactionEchoes(now);
-    const key = reactionEchoKey(zaloId, targetMsgId, icon);
-    const existing = _pendingReactionEchoes.get(key);
-    _pendingReactionEchoes.set(key, { count: (existing?.count ?? 0) + 1, ts: now });
+    _zaloReactionEchoes.mark(reactionEchoKey(zaloId, targetMsgId, icon));
   },
 
   consume(zaloId: string, targetMsgId: string, icon: string): boolean {
-    const now = Date.now();
-    prunePendingReactionEchoes(now);
-    const key = reactionEchoKey(zaloId, targetMsgId, icon);
-    const entry = _pendingReactionEchoes.get(key);
-    if (!entry) return false;
-    decrementPendingReactionEcho(key);
-    return true;
+    return _zaloReactionEchoes.consume(reactionEchoKey(zaloId, targetMsgId, icon));
   },
 
   cancel(zaloId: string, targetMsgId: string, icon: string): void {
-    prunePendingReactionEchoes();
-    const key = reactionEchoKey(zaloId, targetMsgId, icon);
-    decrementPendingReactionEcho(key);
+    _zaloReactionEchoes.cancel(reactionEchoKey(zaloId, targetMsgId, icon));
+  },
+};
+
+export const tgReactionEchoStore = {
+  mark(chatId: number, messageId: number, emoji: string): void {
+    _tgReactionEchoes.mark(tgReactionEchoKey(chatId, messageId, emoji));
+  },
+
+  consume(chatId: number, messageId: number, emoji: string): boolean {
+    return _tgReactionEchoes.consume(tgReactionEchoKey(chatId, messageId, emoji));
+  },
+
+  cancel(chatId: number, messageId: number, emoji: string): void {
+    _tgReactionEchoes.cancel(tgReactionEchoKey(chatId, messageId, emoji));
   },
 };
 

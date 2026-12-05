@@ -6,9 +6,11 @@ import {
   msgStore,
   reactionEchoStore,
   sentMsgStore,
+  tgReactionEchoStore,
 } from '../store.js';
 import { zaloApiWithRetry } from '../utils/zaloRetry.js';
 import type { TelegramBridgeState } from './handlerContext.js';
+import { getUserSelfId } from './userClient.js';
 
 const TG_TO_ZALO: Record<string, Reactions> = {
   '❤️': Reactions.HEART,
@@ -56,6 +58,24 @@ export function registerReactions(dp: Dispatcher, state: TelegramBridgeState): v
     const added = after.filter((e) => !beforeSet.has(e));
     const removed = before.filter((e) => !afterSet.has(e));
 
+    const mappedAdds = added.map((e) => TG_TO_ZALO[e]).filter((r): r is Reactions => Boolean(r));
+    const icon = mappedAdds[0]
+      ?? (removed.length > 0 && after.length === 0 ? Reactions.NONE : undefined);
+
+    // Suppress echo loops when User-bot places/clears a reaction synced from Zalo.
+    // The human's Telegram account matches getUserSelfId(), so match short-lived
+    // (chatId, msgId, emoji) marks rather than ignoring all updates from self.
+    const userSelfId = getUserSelfId();
+    if (upd.actor.type === 'user' && userSelfId !== null && upd.actor.id === userSelfId) {
+      if (added.length > 0 && added.some((e) => tgReactionEchoStore.consume(upd.chat.id, upd.messageId, e))) {
+        return;
+      }
+      if (added.length === 0 && removed.length > 0 && after.length === 0
+        && tgReactionEchoStore.consume(upd.chat.id, upd.messageId, '')) {
+        return;
+      }
+    }
+
     const quote = msgStore.getQuote(upd.messageId);
     const sent = sentMsgStore.get(upd.messageId);
     const targetMsgId = quote?.msgId ?? (sent?.msgIds[0] !== undefined ? String(sent.msgIds[0]) : '');
@@ -78,11 +98,7 @@ export function registerReactions(dp: Dispatcher, state: TelegramBridgeState): v
     }
 
     if (!targetMsgId || !targetCliMsgId || targetCliMsgId === '0' || !targetZaloId) return;
-
-    const mappedAdds = added.map((e) => TG_TO_ZALO[e]).filter((r): r is Reactions => Boolean(r));
-    const icon = mappedAdds[0]
-      ?? (removed.length > 0 && after.length === 0 ? Reactions.NONE : undefined);
-    if (!icon) return;
+    if (icon === undefined) return;
 
     reactionEchoStore.mark(targetZaloId, targetMsgId, icon);
     try {

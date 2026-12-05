@@ -22,6 +22,7 @@ const {
   sentMsgStore,
   setOnTopicsPersisted,
   store,
+  tgReactionEchoStore,
   userCache,
   validateTopicsJson,
 } = await import('../src/store.js');
@@ -204,6 +205,19 @@ test('reactionEchoStore consumes exactly the number of marked echoes', () => {
   assert.equal(reactionEchoStore.consume('g', 'm', '/-heart'), true);
   assert.equal(reactionEchoStore.consume('g', 'm', '/-heart'), true);
   assert.equal(reactionEchoStore.consume('g', 'm', '/-heart'), false);
+});
+
+test('tgReactionEchoStore normalizes variation selectors and handles removal echoes', () => {
+  tgReactionEchoStore.mark(-1001, 42, '❤');
+  assert.equal(tgReactionEchoStore.consume(-1001, 42, '❤️'), true);
+  assert.equal(tgReactionEchoStore.consume(-1001, 42, '❤'), false);
+
+  tgReactionEchoStore.mark(-1001, 43, '');
+  assert.equal(tgReactionEchoStore.consume(-1001, 43, ''), true);
+
+  tgReactionEchoStore.mark(-1001, 44, '👍');
+  tgReactionEchoStore.cancel(-1001, 44, '👍');
+  assert.equal(tgReactionEchoStore.consume(-1001, 44, '👍'), false);
 });
 
 test('reactionEventDedupeStore normalizes target order and actor names', () => {
