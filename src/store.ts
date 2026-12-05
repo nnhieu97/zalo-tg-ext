@@ -380,6 +380,16 @@ const _msgKeyOrder: string[] = [];
 /** Số lượng zaloMsgId trỏ đến mỗi tgMsgId (để tránh xoá quote sớm) */
 const _tgRefCount = new Map<number, number>();
 
+type SelfEchoPatch = Partial<Pick<ZaloQuoteData, 'msgId' | 'cliMsgId' | 'msgType' | 'content' | 'ts' | 'ttl'>>;
+const SELF_ECHO_TTL_MS = 30_000;
+const _pendingSelfEchoes = new Map<string, { patch: SelfEchoPatch; ts: number }>();
+
+function prunePendingSelfEchoes(now = Date.now()): void {
+  for (const [key, entry] of _pendingSelfEchoes) {
+    if (now - entry.ts > SELF_ECHO_TTL_MS) _pendingSelfEchoes.delete(key);
+  }
+}
+
 function _evictOne(): void {
   const old = _msgKeyOrder.shift();
   if (!old) return;
@@ -443,8 +453,35 @@ export const msgStore = {
       }
       _zaloToTg.set(id, tgMsgId);
     }
-    _tgToQuote.set(tgMsgId, quote);
+    const mergedQuote: ZaloQuoteData = { ...quote };
+    if (!mergedQuote.cliMsgId || mergedQuote.cliMsgId === '0') {
+      prunePendingSelfEchoes();
+      for (const id of validIds) {
+        const pending = _pendingSelfEchoes.get(id);
+        if (pending) {
+          Object.assign(mergedQuote, pending.patch);
+          _pendingSelfEchoes.delete(id);
+          break;
+        }
+      }
+    }
+    _tgToQuote.set(tgMsgId, mergedQuote);
     _scheduleMsgPersist();
+  },
+
+  /**
+   * Stash self-echo metadata briefly when Zalo's WebSocket echo beats the
+   * outbound `api.sendMessage` HTTP response so `msgStore.save()` can merge
+   * `cliMsgId` and content immediately.
+   */
+  stashPendingSelfEcho(zaloMsgIds: string[], patch: SelfEchoPatch): void {
+    const validIds = zaloMsgIds.filter(id => id && id !== '0');
+    if (validIds.length === 0) return;
+    const now = Date.now();
+    prunePendingSelfEchoes(now);
+    for (const id of validIds) {
+      _pendingSelfEchoes.set(id, { patch, ts: now });
+    }
   },
 
   /** Get the Telegram message_id for a given Zalo message ID. */

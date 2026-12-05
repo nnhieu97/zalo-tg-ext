@@ -69,23 +69,46 @@ function prepareZaloTextAndMentions(
   return { text, mentions };
 }
 
-/** Track sent Zalo message ID(s) in sentMsgStore; returns false when Zalo confirmed zero msgIds. */
+/**
+ * Track sent Zalo message ID(s) in both `sentMsgStore` and `msgStore` so
+ * subsequent Zalo self-echoes hydrate `cliMsgId` for reactions, 🙈 recall,
+ * and quoted replies. Returns the saved Zalo IDs (empty if Zalo confirmed none).
+ */
 function recordSentMessage(
   tgMsgId: number,
-  resp: SendMessageResponse | null | undefined,
+  resp: SendMessageResponse | { msgIds: Array<string | number> } | null | undefined,
   zaloId: string,
   threadType: 0 | 1,
-): boolean {
-  const msgIds: (string | number)[] = [];
-  if (resp?.message?.msgId !== undefined) msgIds.push(resp.message.msgId);
-  for (const att of resp?.attachment ?? []) {
-    if (att?.msgId !== undefined) msgIds.push(att.msgId);
+  api?: ZaloAPI | null,
+  contentPreview: string | Record<string, unknown> = '',
+): string[] {
+  const rawIds: (string | number)[] = [];
+  if (resp && 'msgIds' in resp) {
+    rawIds.push(...resp.msgIds);
+  } else {
+    if (resp?.message?.msgId !== undefined) rawIds.push(resp.message.msgId);
+    for (const att of resp?.attachment ?? []) {
+      if (att?.msgId !== undefined) rawIds.push(att.msgId);
+    }
   }
-  if (msgIds.length > 0) {
-    sentMsgStore.save(tgMsgId, { msgIds, zaloId, threadType });
-    return true;
+  if (rawIds.length === 0) return [];
+
+  sentMsgStore.save(tgMsgId, { msgIds: rawIds, zaloId, threadType });
+  const stringIds = rawIds.map((id) => String(id)).filter((id) => id && id !== '0');
+  if (stringIds.length > 0) {
+    msgStore.save(tgMsgId, stringIds, {
+      msgId: stringIds[0]!,
+      cliMsgId: '',
+      uidFrom: String(api?.getOwnId?.() ?? ''),
+      ts: String(Math.floor(Date.now() / 1000)),
+      msgType: 'webchat',
+      content: contentPreview,
+      ttl: 0,
+      zaloId,
+      threadType,
+    });
   }
-  return false;
+  return stringIds;
 }
 
 /** Upload an audio attachment with timeout and retry when zca-js returns empty results. */
@@ -145,7 +168,15 @@ async function sendAttachmentsToZalo(
         threadType,
       ),
     );
-    if (!recordSentMessage(msg.id, resp, zaloId, threadType)) {
+    const recorded = recordSentMessage(
+      msg.id,
+      resp,
+      zaloId,
+      threadType,
+      api,
+      caption || `[${logMeta?.kind ?? 'Attachment'}]`,
+    );
+    if (recorded.length === 0) {
       throw new Error('Zalo upload/send returned no msgId (uploadAttachment empty)');
     }
     if (logMeta) {
@@ -222,7 +253,9 @@ async function flushMediaGroup(
         ),
       );
       const primaryTgId = firstWithCaption?.tgMsgId ?? items[0]?.tgMsgId;
-      if (primaryTgId) recordSentMessage(primaryTgId, resp, zaloId, threadType);
+      if (primaryTgId) {
+        recordSentMessage(primaryTgId, resp, zaloId, threadType, api, rawCaption || '[Album]');
+      }
       if (hasLarge) {
         console.log(`[TG→Zalo] Album sent: topic=${topicId} items=${downloaded.length} size=${formatBytes(totalBytes)}`);
       }
@@ -326,14 +359,18 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
     if (!topicId) return;
 
     if (sentMsgStore.isUserBotEcho(msg.id)) return;
-    await sentMsgStore.waitForUserBotSends(topicId);
+    await sentMsgStore.waitForUserBotSends(topicId, msg.id);
     if (sentMsgStore.isUserBotEcho(msg.id)) return;
 
     const entry = store.getEntryByTopic(topicId);
-    if (!entry) return;
+    if (!entry) {
+      console.log(`[TG→Zalo] Skip outbound: unmapped topic=${topicId}`);
+      return;
+    }
 
     const api = state.currentApi;
     if (!api) {
+      console.warn(`[TG→Zalo] Skip outbound: Zalo API not connected (topic=${topicId})`);
       await sendBotPlain(config.telegram.groupId, '❌ Zalo chưa kết nối. Dùng /login để đăng nhập.', { replyTo: topicId }).catch(() => undefined);
       return;
     }
@@ -361,6 +398,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
 
         sentMsgStore.markSending(zaloId);
         try {
+          let firstZaloMsgId: string | undefined;
           for (let i = 0; i < chunks.length; i++) {
             const chunk = chunks[i];
             const chunkMentions = i === 0
@@ -377,8 +415,11 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
                 threadType,
               ),
             );
-            if (i === 0) recordSentMessage(msg.id, resp, zaloId, threadType);
+            if (i === 0) {
+              firstZaloMsgId = recordSentMessage(msg.id, resp, zaloId, threadType, api, chunk)[0];
+            }
           }
+          console.log(`[TG→Zalo] Text sent: topic=${topicId} zaloMsgId=${firstZaloMsgId ?? '?'} len=${text.length}`);
         } finally {
           sentMsgStore.unmarkSending(zaloId);
         }
@@ -513,7 +554,14 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
                   duration: media.duration ? Math.round(media.duration * 1000) : undefined,
                 }, zaloId, threadType),
               );
-              sentMsgStore.save(msg.id, { msgIds: [resp.msgId], zaloId, threadType });
+              recordSentMessage(
+                msg.id,
+                { msgIds: [resp.msgId] },
+                zaloId,
+                threadType,
+                api,
+                preparedCaption.text || '[Video]',
+              );
               console.log(`[TG→Zalo] Video sent: topic=${topicId} zaloMsgId=${resp.msgId} size=${formatBytes(videoSize)}`);
               return;
             }
@@ -562,19 +610,14 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
             };
             const voiceMsgId = resp?.msgId ?? resp?.message?.msgId;
             if (voiceMsgId != null && String(voiceMsgId).length > 0) {
-              sentMsgStore.save(msg.id, { msgIds: [voiceMsgId], zaloId, threadType });
-              const ownUid = String(api.getOwnId?.() ?? '');
-              msgStore.save(msg.id, [String(voiceMsgId)], {
-                msgId: String(voiceMsgId),
-                cliMsgId: '',
-                uidFrom: ownUid,
-                ts: String(Math.floor(Date.now() / 1000)),
-                msgType: 'webchat',
-                content: '[Voice]',
-                ttl: 0,
+              recordSentMessage(
+                msg.id,
+                { msgIds: [voiceMsgId] },
                 zaloId,
                 threadType,
-              });
+                api,
+                '[Voice]',
+              );
             }
             sentViaVoice = true;
             console.log(`[TG→Zalo] Voice sent: topic=${topicId} zaloMsgId=${voiceMsgId ?? '?'} size=${formatBytes(m4aSize)}`);
@@ -685,7 +728,8 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
         sentMsgStore.markSending(zaloId);
         try {
           const resp = await zaloApiWithRetry(() => api.sendMessage({ msg: text }, zaloId, threadType));
-          recordSentMessage(msg.id, resp, zaloId, threadType);
+          const sentIds = recordSentMessage(msg.id, resp, zaloId, threadType, api, text);
+          console.log(`[TG→Zalo] Location sent: topic=${topicId} zaloMsgId=${sentIds[0] ?? '?'}`);
         } finally {
           sentMsgStore.unmarkSending(zaloId);
         }
@@ -699,7 +743,8 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
         sentMsgStore.markSending(zaloId);
         try {
           const resp = await zaloApiWithRetry(() => api.sendMessage({ msg: text }, zaloId, threadType));
-          recordSentMessage(msg.id, resp, zaloId, threadType);
+          const sentIds = recordSentMessage(msg.id, resp, zaloId, threadType, api, text);
+          console.log(`[TG→Zalo] Contact sent: topic=${topicId} zaloMsgId=${sentIds[0] ?? '?'}`);
         } finally {
           sentMsgStore.unmarkSending(zaloId);
         }

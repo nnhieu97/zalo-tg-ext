@@ -105,6 +105,21 @@ test('msgStore patches echo metadata without losing thread identity', () => {
   });
 });
 
+test('msgStore merges stashed self-echo cliMsgId when WebSocket echo beats sendMessage response', () => {
+  msgStore.stashPendingSelfEcho(['fast-echo-1'], {
+    msgId: 'fast-echo-1',
+    cliMsgId: 'cli-fast-1',
+    msgType: 'webchat',
+    content: 'hello',
+  });
+  msgStore.save(9205, ['fast-echo-1'], {
+    ...quote('fast-echo-1', 'dm-fast', 0),
+    cliMsgId: '',
+  });
+  assert.equal(msgStore.getQuote(9205)?.cliMsgId, 'cli-fast-1');
+  assert.equal(msgStore.getQuote(9205)?.content, 'hello');
+});
+
 test('userCache resolves names case- and diacritic-insensitively', () => {
   userCache.save('u-store-1', 'Đặng Mỹ Linh');
   assert.equal(userCache.resolveByName('dang my linh'), 'u-store-1');

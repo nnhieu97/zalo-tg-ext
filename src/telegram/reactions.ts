@@ -27,14 +27,24 @@ const TG_TO_ZALO: Record<string, Reactions> = {
   '😂': Reactions.HAHA,
   '🤣': Reactions.HAHA,
   '😁': Reactions.HAHA,
+  '😄': Reactions.HAHA,
   '😮': Reactions.WOW,
   '😱': Reactions.WOW,
+  '🤯': Reactions.WOW,
   '😢': Reactions.CRY,
   '😭': Reactions.CRY,
-  '💔': Reactions.CRY,
+  '💔': Reactions.BROKEN_HEART,
   '😡': Reactions.ANGRY,
   '🤬': Reactions.ANGRY,
-  '👎': Reactions.ANGRY,
+  '👎': Reactions.DISLIKE,
+  '💩': Reactions.SHIT,
+  '🌹': Reactions.ROSE,
+  '😕': Reactions.CONFUSED,
+  '🤔': Reactions.CONFUSED,
+  '😉': Reactions.WINK,
+  '👌': Reactions.OK,
+  '🙏': Reactions.PRAY,
+  '😎': Reactions.COOL,
 };
 
 function toEmojiList(items: ReadonlyArray<unknown>): string[] {
@@ -48,7 +58,10 @@ export function registerReactions(dp: Dispatcher, state: TelegramBridgeState): v
     if (upd.actor.type === 'user' && upd.actor.isBot) return;
 
     const api = state.currentApi;
-    if (!api) return;
+    if (!api) {
+      console.warn(`[TG→Zalo] Reaction skipped: Zalo API not connected (tgMsgId=${upd.messageId})`);
+      return;
+    }
 
     const before = toEmojiList(upd.before);
     const after = toEmojiList(upd.after);
@@ -97,7 +110,14 @@ export function registerReactions(dp: Dispatcher, state: TelegramBridgeState): v
       }
     }
 
-    if (!targetMsgId || !targetCliMsgId || targetCliMsgId === '0' || !targetZaloId) return;
+    if (!targetMsgId || !targetZaloId) {
+      console.log(`[TG→Zalo] Reaction skipped: no Zalo mapping for tgMsgId=${upd.messageId}`);
+      return;
+    }
+    if (!targetCliMsgId || targetCliMsgId === '0') {
+      console.warn(`[TG→Zalo] Reaction skipped: missing cliMsgId for tgMsgId=${upd.messageId} zaloMsgId=${targetMsgId}`);
+      return;
+    }
     if (icon === undefined) return;
 
     reactionEchoStore.mark(targetZaloId, targetMsgId, icon);
@@ -108,6 +128,11 @@ export function registerReactions(dp: Dispatcher, state: TelegramBridgeState): v
           threadId: targetZaloId,
           type: targetThreadType,
         }),
+      );
+      console.log(
+        icon === Reactions.NONE
+          ? `[TG→Zalo] Reaction removed → Zalo on msg ${targetMsgId}`
+          : `[TG→Zalo] Reaction "${added[0] ?? icon}" → Zalo "${icon}" on msg ${targetMsgId}`,
       );
     } catch (err) {
       reactionEchoStore.cancel(targetZaloId, targetMsgId, icon);

@@ -848,27 +848,39 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       // Skip TG→Zalo echo (re-emitted by Zalo server) but forward
       // real self messages sent directly from the Zalo app.
       if (msg.isSelf) {
-        // Hydrate quote metadata from self echo:
-        // TG→Zalo media is first stored with placeholder quote data; when echo
-        // arrives we replace it with real msgType/content so future replies in
-        // Telegram produce native quote previews in Zalo.
-        const _tgId = msgStore.getTgMsgId(msg.data.msgId)
-          ?? (msg.data.realMsgId ? msgStore.getTgMsgId(msg.data.realMsgId) : undefined)
-          ?? ((msg.data.cliMsgId && msg.data.cliMsgId !== '0')
-            ? msgStore.getTgMsgId(msg.data.cliMsgId)
-            : undefined);
+        // Hydrate quote metadata (including real cliMsgId) from self echo so
+        // reactions, 🙈 recall, and quoted replies work on TG→Zalo messages.
+        const echoIds = [msg.data.msgId, msg.data.realMsgId, msg.data.cliMsgId]
+          .map((id) => (id === undefined || id === null ? '' : String(id).trim()))
+          .filter((id) => Boolean(id && id !== '0'));
+        const { text: _echoText, media: _echoMedia } = parseContent(msg.data.content);
+        const _echoContent = _echoText !== null ? _echoText : (_echoMedia as Record<string, unknown>);
+        const echoPatch = {
+          msgId: msg.data.msgId || msg.data.realMsgId || '',
+          cliMsgId: msg.data.cliMsgId ?? '',
+          msgType: msg.data.msgType ?? ZALO_MSG_TYPES.TEXT,
+          content: _echoContent,
+          ts: msg.data.ts,
+          ttl: msg.data.ttl ?? 0,
+        };
+
+        let _tgId: number | undefined;
+        for (const id of echoIds) {
+          _tgId = msgStore.getTgMsgId(id) ?? sentMsgStore.getByZaloMsgId(id);
+          if (_tgId !== undefined) break;
+        }
 
         if (_tgId !== undefined) {
-          const { text: _echoText, media: _echoMedia } = parseContent(msg.data.content);
-          const _echoContent = _echoText !== null ? _echoText : (_echoMedia as Record<string, unknown>);
-          msgStore.updateQuoteFromEcho(_tgId, {
-            msgId: msg.data.msgId || msg.data.realMsgId || '',
-            cliMsgId: msg.data.cliMsgId ?? '',
-            msgType: msg.data.msgType ?? ZALO_MSG_TYPES.TEXT,
-            content: _echoContent,
-            ts: msg.data.ts,
-            ttl: msg.data.ttl ?? 0,
-          });
+          if (msgStore.getQuote(_tgId)) {
+            msgStore.updateQuoteFromEcho(_tgId, echoPatch);
+          } else {
+            msgStore.save(_tgId, echoIds, {
+              ...echoPatch,
+              uidFrom: String(api.getOwnId?.() ?? ''),
+              zaloId: msg.threadId,
+              threadType: msg.type as 0 | 1,
+            });
+          }
         }
 
         // If this msgId is already tracked in sentMsgStore OR we're in the
@@ -876,6 +888,9 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         const isEcho = sentMsgStore.getByZaloMsgId(msg.data.msgId) !== undefined
           || sentMsgStore.isSendingTo(msg.threadId);
         if (isEcho) {
+          if (_tgId === undefined) {
+            msgStore.stashPendingSelfEcho(echoIds, echoPatch);
+          }
           console.log(`[Zalo→TG] Skip echo self message (${msg.data.msgId})`);
           return;
         }
