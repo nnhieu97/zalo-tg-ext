@@ -1,7 +1,6 @@
 import type { Dispatcher, MessageContext } from '@mtcute/dispatcher';
 import type { FileLocation } from '@mtcute/node';
 import path from 'path';
-import { stat } from 'fs/promises';
 import { ThreadType, type SendMessageResponse } from 'zca-js';
 import type { ZaloAPI } from '../zalo/types.js';
 import { config } from '../config.js';
@@ -19,6 +18,9 @@ import {
   convertToM4a,
   convertWebmToGif,
   extractVideoThumbnail,
+  formatBytes,
+  getFileSize,
+  LARGE_MEDIA_LOG_BYTES,
 } from '../utils/media.js';
 import { isTransientNetworkError, zaloApiWithRetry } from '../utils/zaloRetry.js';
 import { getBotClient } from './botClient.js';
@@ -94,11 +96,9 @@ async function sendAttachmentsToZalo(
   threadType: 0 | 1,
   replyToMsgId: number | undefined,
   extraCleanPaths: string[] = [],
+  logMeta?: { kind: string; topicId: number; sizeBytes?: number },
 ): Promise<void> {
   const quote = getZaloQuote(replyToMsgId, zaloId);
-  const cleanup = () => {
-    for (const p of [...filePaths, ...extraCleanPaths]) cleanTemp(p);
-  };
 
   sentMsgStore.markSending(zaloId);
   try {
@@ -115,9 +115,15 @@ async function sendAttachmentsToZalo(
       ),
     );
     recordSentMessage(msg.id, resp, zaloId, threadType);
+    if (logMeta) {
+      const zaloMsgId = resp?.attachment?.[0]?.msgId ?? resp?.message?.msgId ?? '';
+      const sizeStr = logMeta.sizeBytes ? ` size=${formatBytes(logMeta.sizeBytes)}` : '';
+      console.log(`[TG→Zalo] ${logMeta.kind} sent: topic=${logMeta.topicId}${zaloMsgId ? ` zaloMsgId=${zaloMsgId}` : ''}${sizeStr}`);
+    }
   } finally {
     sentMsgStore.unmarkSending(zaloId);
-    cleanup();
+    for (const p of filePaths) await cleanTemp(p, logMeta ? '[TG→Zalo]' : undefined);
+    for (const p of extraCleanPaths) await cleanTemp(p);
   }
 }
 
@@ -132,13 +138,25 @@ async function flushMediaGroup(
 ): Promise<void> {
   const bot = getBotClient();
   const downloaded: string[] = [];
+  let hasLarge = false;
+  let totalBytes = 0;
   try {
     for (const item of items) {
       if (!item.media) continue;
+      if ((item.fileSize ?? 0) >= LARGE_MEDIA_LOG_BYTES) {
+        hasLarge = true;
+        console.log(`[TG→Zalo] Album item download: topic=${topicId} file="${item.fname}" size=${formatBytes(item.fileSize!)}`);
+      }
       const p = await downloadTelegramMediaToTemp(bot, item.media, item.fname);
       downloaded.push(p);
+      const sz = await getFileSize(p);
+      totalBytes += sz;
+      if (sz >= LARGE_MEDIA_LOG_BYTES) hasLarge = true;
     }
     if (downloaded.length === 0) return;
+    if (hasLarge) {
+      console.log(`[TG→Zalo] Album upload: topic=${topicId} items=${downloaded.length} size=${formatBytes(totalBytes)}`);
+    }
 
     const firstWithCaption = items.find((i) => i.caption && i.caption.trim().length > 0);
     const rawCaption = firstWithCaption?.caption ?? '';
@@ -172,6 +190,9 @@ async function flushMediaGroup(
       );
       const primaryTgId = firstWithCaption?.tgMsgId ?? items[0]?.tgMsgId;
       if (primaryTgId) recordSentMessage(primaryTgId, resp, zaloId, threadType);
+      if (hasLarge) {
+        console.log(`[TG→Zalo] Album sent: topic=${topicId} items=${downloaded.length} size=${formatBytes(totalBytes)}`);
+      }
     } finally {
       sentMsgStore.unmarkSending(zaloId);
     }
@@ -179,7 +200,7 @@ async function flushMediaGroup(
     console.error('[TG→Zalo] Album flush failed:', err);
     await sendBotPlain(config.telegram.groupId, `❌ Lỗi gửi album sang Zalo: ${String(err)}`, { replyTo: topicId }).catch(() => undefined);
   } finally {
-    for (const p of downloaded) cleanTemp(p);
+    for (const p of downloaded) await cleanTemp(p, hasLarge ? '[TG→Zalo]' : undefined);
   }
 }
 
@@ -405,7 +426,16 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
       if (media.type === 'video' && (media.isAnimation || media.isLegacyGif)) {
         const ext = media.mimeType?.includes('gif') ? 'gif' : 'mp4';
         const fname = sanitizeFileName(media.fileName || '', `animation_${msg.id}.${ext}`);
+        const hintedLarge = (media.fileSize ?? 0) >= LARGE_MEDIA_LOG_BYTES;
+        if (hintedLarge) {
+          console.log(`[TG→Zalo] Animation download: topic=${topicId} file="${fname}" size=${formatBytes(media.fileSize!)}`);
+        }
         const tempPath = await downloadTelegramMediaToTemp(bot, media, fname);
+        const actualSize = await getFileSize(tempPath);
+        const isLarge = hintedLarge || actualSize >= LARGE_MEDIA_LOG_BYTES;
+        if (isLarge) {
+          console.log(`[TG→Zalo] Animation upload: topic=${topicId} path=${tempPath} size=${formatBytes(actualSize)}`);
+        }
         await sendAttachmentsToZalo(
           api,
           msg,
@@ -415,6 +445,8 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
           zaloId,
           threadType,
           replyToMsgId,
+          [],
+          isLarge ? { kind: 'Animation', topicId, sizeBytes: actualSize } : undefined,
         );
         return;
       }
@@ -422,7 +454,10 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
       // ── 5. Video ───────────────────────────────────────────────────────────
       if (media.type === 'video') {
         const fname = sanitizeFileName(media.fileName || '', `video_${msg.id}.mp4`);
+        console.log(`[TG→Zalo] Video download: topic=${topicId} file="${fname}"${media.fileSize ? ` size=${formatBytes(media.fileSize)}` : ''}`);
         const videoPath = await downloadTelegramMediaToTemp(bot, media, fname);
+        const videoSize = (await getFileSize(videoPath)) || media.fileSize || 0;
+        console.log(`[TG→Zalo] Video upload: topic=${topicId} path=${videoPath} size=${formatBytes(videoSize)}`);
         const thumbPath = await extractVideoThumbnail(videoPath);
 
         if (thumbPath) {
@@ -446,12 +481,13 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
                 }, zaloId, threadType),
               );
               sentMsgStore.save(msg.id, { msgIds: [resp.msgId], zaloId, threadType });
+              console.log(`[TG→Zalo] Video sent: topic=${topicId} zaloMsgId=${resp.msgId} size=${formatBytes(videoSize)}`);
               return;
             }
           } finally {
             sentMsgStore.unmarkSending(zaloId);
-            cleanTemp(videoPath);
-            cleanTemp(thumbPath);
+            await cleanTemp(videoPath, '[TG→Zalo]');
+            await cleanTemp(thumbPath);
           }
         }
 
@@ -466,6 +502,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
           threadType,
           replyToMsgId,
           thumbPath ? [thumbPath] : [],
+          { kind: 'Video', topicId, sizeBytes: videoSize },
         );
         return;
       }
@@ -474,7 +511,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
       if (media.type === 'voice') {
         const oggPath = await downloadTelegramMediaToTemp(bot, media, `voice_${msg.id}.ogg`);
         const m4aPath = await convertToM4a(oggPath);
-        cleanTemp(oggPath);
+        await cleanTemp(oggPath);
 
         sentMsgStore.markSending(zaloId);
         try {
@@ -489,7 +526,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
           }
         } finally {
           sentMsgStore.unmarkSending(zaloId);
-          cleanTemp(m4aPath);
+          await cleanTemp(m4aPath);
         }
         return;
       }
@@ -512,7 +549,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
             convertedPath = await convertStickerToPng(rawStickerPath);
           }
         } finally {
-          cleanTemp(rawStickerPath);
+          await cleanTemp(rawStickerPath);
         }
         await sendAttachmentsToZalo(
           api,
@@ -531,13 +568,16 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
       if (media.type === 'document' || media.type === 'audio') {
         const fallback = media.type === 'audio' ? `audio_${msg.id}.mp3` : `file_${msg.id}`;
         const fname = sanitizeFileName(media.fileName || '', fallback);
+        const kind = media.type === 'audio' ? 'Audio' : 'File';
+        console.log(`[TG→Zalo] ${kind} download: topic=${topicId} file="${fname}"${media.fileSize ? ` size=${formatBytes(media.fileSize)}` : ''}`);
         const docPath = await downloadTelegramMediaToTemp(bot, media, fname);
-        const info = await stat(docPath).catch(() => null);
-        if (info && info.size === 0) {
-          cleanTemp(docPath);
+        const docSize = await getFileSize(docPath);
+        if (docSize === 0) {
+          await cleanTemp(docPath, '[TG→Zalo]');
           await sendBotPlain(config.telegram.groupId, '❌ Tệp rỗng (0 bytes), không thể gửi sang Zalo.', { replyTo: topicId });
           return;
         }
+        console.log(`[TG→Zalo] ${kind} upload: topic=${topicId} path=${docPath} size=${formatBytes(docSize)}`);
         await sendAttachmentsToZalo(
           api,
           msg,
@@ -547,6 +587,8 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
           zaloId,
           threadType,
           replyToMsgId,
+          [],
+          { kind, topicId, sizeBytes: docSize },
         );
         return;
       }

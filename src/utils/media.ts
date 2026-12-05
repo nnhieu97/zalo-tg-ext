@@ -124,9 +124,44 @@ export async function downloadToTempFromCandidates(
   throw new AggregateError(errors, `Failed to download media from ${candidates.length} URL candidate(s)`);
 }
 
-/** Remove a temp file, ignoring errors. */
-export async function cleanTemp(filePath: string): Promise<void> {
-  try { await unlink(filePath); } catch { /* ignore */ }
+export const LARGE_MEDIA_LOG_BYTES = 5 * 1024 * 1024;
+
+/** Return file size in bytes, or 0 if the file cannot be statted. */
+export async function getFileSize(filePath: string): Promise<number> {
+  try {
+    return (await stat(filePath)).size;
+  } catch {
+    return 0;
+  }
+}
+
+/** Format byte count cleanly for activity logs (e.g. 12.4 MB, 540 KB). */
+export function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+/** Remove a temp file, optionally logging when cleaned (always logs for >= 5 MB files). */
+export async function cleanTemp(filePath: string, logTag?: string): Promise<void> {
+  let size: number | null = null;
+  try {
+    size = (await stat(filePath)).size;
+  } catch {
+    return;
+  }
+  try {
+    await unlink(filePath);
+    if (logTag || size >= LARGE_MEDIA_LOG_BYTES) {
+      console.log(`${logTag ?? '[Media]'} Temp cleaned: ${filePath} (${formatBytes(size)})`);
+    }
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    if (code !== 'ENOENT') {
+      console.warn(`${logTag ?? '[Media]'} Temp cleanup failed: ${filePath}`, err);
+    }
+  }
 }
 
 /**

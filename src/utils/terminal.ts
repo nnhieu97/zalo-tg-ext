@@ -1,3 +1,4 @@
+import { format } from 'node:util';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -717,8 +718,11 @@ function formatTaggedLog(method: ConsoleMethod, args: unknown[]): void {
   }
   const match = /^\[([^\]]+)]\s*(.*)$/s.exec(first);
   if (!match) {
+    const formatted = args.length > 1 && /%[sdifjoO%]/.test(first)
+      ? format(first, ...args.slice(1))
+      : first;
     if (dashboardActive && canUseDashboard()) {
-      addEvent('APP', first, method === 'error' ? 'error' : method === 'warn' ? 'warn' : 'muted');
+      addEvent('APP', formatted, method === 'error' ? 'error' : method === 'warn' ? 'warn' : 'muted');
     } else nativeConsole[method](...args);
     return;
   }

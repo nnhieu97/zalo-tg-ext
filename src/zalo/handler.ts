@@ -28,7 +28,7 @@ import {
   type TgSendOptions,
 } from '../telegram/mediaSender.js';
 import { config } from '../config.js';
-import { downloadToTemp, downloadToTempFromCandidates, cleanTemp, convertSpriteSheetToGif, sanitizeFileName, runWithConcurrency } from '../utils/media.js';
+import { downloadToTemp, downloadToTempFromCandidates, cleanTemp, convertSpriteSheetToGif, sanitizeFileName, runWithConcurrency, formatBytes, getFileSize, LARGE_MEDIA_LOG_BYTES } from '../utils/media.js';
 import { createSharedTempPath } from '../utils/sharedTemp.js';
 import { applyZaloMarkupHtml, formatGroupMsgHtml, formatGroupMsg, groupCaption, topicName, truncate, escapeHtml } from '../utils/format.js';
 import type { ZaloStyle } from '../utils/format.js';
@@ -1303,7 +1303,12 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           ).catch(notifyErr => console.error('[ZaloHandler] Failed to send GIF-download-failure notice:', notifyErr));
           return;
         }
+        const gifSize = await getFileSize(localPath);
+        const isLarge = gifSize >= LARGE_MEDIA_LOG_BYTES;
         try {
+          if (isLarge) {
+            console.log(`[Zalo→TG] GIF upload: topic=${topicId} path=${localPath} size=${formatBytes(gifSize)}`);
+          }
           const sent = await sendAnimationWithFallback(
             localPath,
             { ...tgBase, caption: caption || undefined },
@@ -1311,73 +1316,50 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
             msg.isSelf,
           );
           saveTgMapping(sent);
-          console.log(`[Zalo→TG] GIF sent: topic=${topicId} msgId=${sent.id}`);
-        } finally { await cleanTemp(localPath); }
+          console.log(`[Zalo→TG] GIF sent: topic=${topicId} msgId=${sent.id}${isLarge ? ` size=${formatBytes(gifSize)}` : ''}`);
+        } finally { await cleanTemp(localPath, isLarge ? '[Zalo→TG]' : undefined); }
         return;
       }
 
-      // ── 4. File ────────────────────────────────────────────────────────────
-      if (msgType === ZALO_MSG_TYPES.FILE) {
+      // ── 4 & 5. File / Video ────────────────────────────────────────────────
+      if (msgType === ZALO_MSG_TYPES.FILE || msgType === ZALO_MSG_TYPES.VIDEO) {
+        const isVideo = msgType === ZALO_MSG_TYPES.VIDEO;
+        const kind = isVideo ? 'Video' : 'File';
         const url = media.href;
-        // title holds the original filename (e.g. "report.pdf")
-        const fileName = media.title ?? `file_${Date.now()}`;
+        const fileName = isVideo ? `video_${Date.now()}.mp4` : (media.title ?? `file_${Date.now()}`);
         if (!url) {
-          console.warn('[ZaloHandler] File: no URL found in content:', media);
+          console.warn(`[ZaloHandler] ${kind}: no URL found in content:`, media);
           return;
         }
+        console.log(`[Zalo→TG] ${kind} download: topic=${topicId}${isVideo ? '' : ` name="${fileName}"`}`);
         let localPath: string;
         try {
           localPath = await (earlyDlPromise ?? downloadToTemp(url, fileName));
         } catch (dlErr) {
-          console.warn(`[ZaloHandler] File download failed after retries: ${fileName}`, dlErr);
+          console.warn(`[ZaloHandler] ${kind} download failed after retries: ${fileName}`, dlErr);
+          const failLabel = isVideo ? 'video' : `file <b>${escapeHtml(fileName)}</b>`;
           await sendBotText(
-            `${caption}\n⚠️ <i>Không thể tải file <b>${escapeHtml(fileName)}</b> từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
+            `${caption}\n⚠️ <i>Không thể tải ${failLabel} từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
             tgBase,
-          ).catch(notifyErr => console.error('[ZaloHandler] Failed to send file-download-failure notice:', notifyErr));
+          ).catch(notifyErr => console.error(`[ZaloHandler] Failed to send ${kind.toLowerCase()}-download-failure notice:`, notifyErr));
           return;
         }
         try {
-          const sent = await sendTg(
-            (client, wrapSend) => sendDocumentFile(client, config.telegram.groupId, localPath, {
-              ...tgOpts,
-              fileName: sanitizeFileName(fileName),
-              wrapSend,
-            }),
-            { preferUser: msg.isSelf, threadId: topicId },
-          );
-          saveTgMapping(sent);
-        } finally { await cleanTemp(localPath); }
-        return;
-      }
-
-      // ── 5. Video ───────────────────────────────────────────────────────────
-      if (msgType === ZALO_MSG_TYPES.VIDEO) {
-        const url = media.href;
-        if (!url) { console.warn('[ZaloHandler] Video: no URL found in content:', media); return; }
-        let localPath: string;
-        try {
-          localPath = await (earlyDlPromise ?? downloadToTemp(url, `video_${Date.now()}.mp4`));
-        } catch (dlErr) {
-          console.warn('[ZaloHandler] Video download failed after retries:', dlErr);
-          await sendBotText(
-            `${caption}\n⚠️ <i>Không thể tải video từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
-            tgBase,
-          ).catch(notifyErr => console.error('[ZaloHandler] Failed to send video-download-failure notice:', notifyErr));
-          return;
-        }
-        try {
+          const fileSize = await getFileSize(localPath);
           const rawExt = path.extname(localPath).toLowerCase();
-          const videoExt = rawExt && rawExt !== '.bin' ? rawExt : '.mp4';
+          const outName = isVideo
+            ? `video_${Date.now()}${rawExt && rawExt !== '.bin' ? rawExt : '.mp4'}`
+            : sanitizeFileName(fileName);
+          console.log(`[Zalo→TG] ${kind} upload: topic=${topicId} path=${localPath} size=${formatBytes(fileSize)}`);
           const sent = await sendTg(
-            (client, wrapSend) => sendVideoFile(client, config.telegram.groupId, localPath, {
-              ...tgOpts,
-              fileName: `video_${Date.now()}${videoExt}`,
-              wrapSend,
-            }),
+            (client, wrapSend) => isVideo
+              ? sendVideoFile(client, config.telegram.groupId, localPath, { ...tgOpts, fileName: outName, wrapSend })
+              : sendDocumentFile(client, config.telegram.groupId, localPath, { ...tgOpts, fileName: outName, wrapSend }),
             { preferUser: msg.isSelf, threadId: topicId },
           );
           saveTgMapping(sent);
-        } finally { await cleanTemp(localPath); }
+          console.log(`[Zalo→TG] ${kind} sent: topic=${topicId} msgId=${sent.id}${isVideo ? '' : ` name="${fileName}"`} size=${formatBytes(fileSize)}`);
+        } finally { await cleanTemp(localPath, '[Zalo→TG]'); }
         return;
       }
 
@@ -1406,6 +1388,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
             { preferUser: msg.isSelf, threadId: topicId },
           );
           saveTgMapping(sent);
+          console.log(`[Zalo→TG] Voice sent: topic=${topicId} msgId=${sent.id}`);
         } finally { await cleanTemp(localPath); }
         return;
       }
