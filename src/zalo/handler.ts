@@ -2511,8 +2511,8 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       const topicId = store.getTopicByZalo(groupId, 1 /* Group */);
       if (topicId === undefined) return;
 
-      const members: Array<{ dName?: string }> = data?.updateMembers ?? [];
-      const names = members.map(m => m.dName ?? '?').join(', ');
+      const members: Array<{ dName?: string }> = Array.isArray(data?.updateMembers) ? data.updateMembers : [];
+      const names = members.map(m => m.dName?.trim() || '?').join(', ') || 'Ai đó';
       const actor  = data?.creatorId === data?.sourceId ? '' : '';  // unused for now
       void actor;
 

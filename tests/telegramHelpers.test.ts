@@ -12,6 +12,18 @@ test('toMtcuteHtml preserves line breaks outside <pre> and leaves <pre> untouche
   assert.equal(res.text, 'Line 1\nLine 2\na\nb\nLine 3');
 });
 
+test('toMtcuteHtml strips zero-length entities from empty or whitespace-only tags', async () => {
+  const { toMtcuteHtml } = await import('../src/telegram/html.js');
+  const res = toMtcuteHtml('<i>➕ <b>   </b> đã tham gia nhóm</i>');
+  assert.equal(typeof res, 'object');
+  if (typeof res === 'object' && res !== null) {
+    assert.equal(res.text, '➕ đã tham gia nhóm');
+    assert.ok((res.entities ?? []).every((e) => e.length > 0 && e.offset >= 0 && e.offset + e.length <= res.text.length));
+    assert.equal(res.entities?.length, 1);
+  }
+  assert.equal(toMtcuteHtml('<b></b>'), '');
+});
+
 test('MTCUTE_FULL_NETWORK_OPTIONS provides full socket counts for normal and premium', async () => {
   const { MTCUTE_FULL_NETWORK_OPTIONS } = await import('../src/telegram/mediaSender.js');
   const fn = MTCUTE_FULL_NETWORK_OPTIONS.connectionCount!;
