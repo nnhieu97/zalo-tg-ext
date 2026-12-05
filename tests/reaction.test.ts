@@ -57,7 +57,7 @@ test('handles missing payload safely', () => {
   assert.deepEqual(extractReactionTargetMsgIds(null), []);
 });
 
-test('resolveNativeTelegramReactionPlan routes self reactions via User-bot and never falls back to Bot', () => {
+test('resolveNativeTelegramReactionPlan uses User-bot only in DMs and routes all group reactions to summary', () => {
   assert.deepEqual(resolveNativeTelegramReactionPlan({
     threadType: 0,
     isSelfReaction: true,
@@ -74,7 +74,15 @@ test('resolveNativeTelegramReactionPlan routes self reactions via User-bot and n
     tgReaction: '❤',
     dmNativeReaction: true,
     userClientReady: true,
-  }), { action: 'send', actor: 'user', emoji: '❤' });
+  }), { action: 'summary', isRemove: false });
+
+  assert.deepEqual(resolveNativeTelegramReactionPlan({
+    threadType: 1,
+    isSelfReaction: true,
+    rIcon: '',
+    dmNativeReaction: true,
+    userClientReady: true,
+  }), { action: 'summary', isRemove: true });
 
   assert.deepEqual(resolveNativeTelegramReactionPlan({
     threadType: 0,
@@ -91,7 +99,7 @@ test('resolveNativeTelegramReactionPlan routes self reactions via User-bot and n
     tgReaction: '❤',
     dmNativeReaction: true,
     userClientReady: false,
-  }), { action: 'summary' });
+  }), { action: 'summary', isRemove: false });
 
   assert.deepEqual(resolveNativeTelegramReactionPlan({
     threadType: 0,
@@ -99,10 +107,10 @@ test('resolveNativeTelegramReactionPlan routes self reactions via User-bot and n
     rIcon: '',
     dmNativeReaction: true,
     userClientReady: false,
-  }), { action: 'skip' });
+  }), { action: 'summary', isRemove: true });
 });
 
-test('resolveNativeTelegramReactionPlan routes DM peer add/remove via Bot and skips group removals', () => {
+test('resolveNativeTelegramReactionPlan routes DM peer add/remove via Bot and group peer add/remove to summary', () => {
   assert.deepEqual(resolveNativeTelegramReactionPlan({
     threadType: 0,
     isSelfReaction: false,
@@ -127,7 +135,7 @@ test('resolveNativeTelegramReactionPlan routes DM peer add/remove via Bot and sk
     tgReaction: '👍',
     dmNativeReaction: true,
     userClientReady: true,
-  }), { action: 'summary' });
+  }), { action: 'summary', isRemove: false });
 
   assert.deepEqual(resolveNativeTelegramReactionPlan({
     threadType: 1,
@@ -135,7 +143,7 @@ test('resolveNativeTelegramReactionPlan routes DM peer add/remove via Bot and sk
     rIcon: '',
     dmNativeReaction: true,
     userClientReady: true,
-  }), { action: 'skip' });
+  }), { action: 'summary', isRemove: true });
 
   assert.deepEqual(resolveNativeTelegramReactionPlan({
     threadType: 0,
@@ -143,5 +151,5 @@ test('resolveNativeTelegramReactionPlan routes DM peer add/remove via Bot and sk
     rIcon: '',
     dmNativeReaction: false,
     userClientReady: true,
-  }), { action: 'skip' });
+  }), { action: 'summary', isRemove: true });
 });

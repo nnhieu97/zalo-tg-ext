@@ -1044,6 +1044,8 @@ export interface ReactionSummaryEntry {
   /** emoji → actor display name → count (Zalo lets one person drop the same
    *  icon multiple times; total is a real number, e.g. ❤️ ×3) */
   reactions: Record<string, Record<string, number>>;
+  /** Optional UID → display name index so removals match even if display name changed. */
+  actorNamesByUid?: Record<string, string>;
   debounceTimer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -1051,7 +1053,7 @@ const _reactionSummaries = new Map<number, ReactionSummaryEntry>(); // tgMsgId �
 
 export const reactionSummaryStore = {
   /** Add or update a reaction. Returns the entry for this tgMsgId. */
-  upsert(tgMsgId: number, emoji: string, actorName: string): ReactionSummaryEntry {
+  upsert(tgMsgId: number, emoji: string, actorName: string, actorUid?: string): ReactionSummaryEntry {
     if (_reactionSummaries.size >= 500) {
       const toDelete: number[] = [];
       for (const [id, e] of _reactionSummaries) {
@@ -1065,9 +1067,42 @@ export const reactionSummaryStore = {
       entry = { summaryTgMsgId: null, lastSentText: '', reactions: {}, debounceTimer: null };
       _reactionSummaries.set(tgMsgId, entry);
     }
+    if (actorUid) {
+      if (!entry.actorNamesByUid) entry.actorNamesByUid = {};
+      entry.actorNamesByUid[actorUid] = actorName;
+    }
     if (!entry.reactions[emoji]) entry.reactions[emoji] = {};
     entry.reactions[emoji]![actorName] = (entry.reactions[emoji]![actorName] ?? 0) + 1;
     return entry;
+  },
+
+  /** Remove all reactions belonging to an actor (when Zalo emits rIcon === ''). */
+  removeActor(tgMsgId: number, actorName: string, actorUid?: string): ReactionSummaryEntry | undefined {
+    const entry = _reactionSummaries.get(tgMsgId);
+    if (!entry) return undefined;
+
+    const candidateNames = new Set<string>([actorName]);
+    const trackedName = actorUid ? entry.actorNamesByUid?.[actorUid] : undefined;
+    if (trackedName) candidateNames.add(trackedName);
+
+    for (const [emoji, actors] of Object.entries(entry.reactions)) {
+      for (const name of candidateNames) {
+        delete actors[name];
+      }
+      if (Object.keys(actors).length === 0) {
+        delete entry.reactions[emoji];
+      }
+    }
+    if (actorUid && entry.actorNamesByUid) {
+      delete entry.actorNamesByUid[actorUid];
+    }
+    return entry;
+  },
+
+  clear(tgMsgId: number): void {
+    const entry = _reactionSummaries.get(tgMsgId);
+    if (entry?.debounceTimer) clearTimeout(entry.debounceTimer);
+    _reactionSummaries.delete(tgMsgId);
   },
 
   setSummaryMsgId(tgMsgId: number, summaryMsgId: number): void {

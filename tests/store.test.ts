@@ -293,6 +293,27 @@ test('reactionSummaryStore does not duplicate the same actor per emoji', () => {
   assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×2 Alice  👍 Bob');
 });
 
+test('reactionSummaryStore removes actor reactions cleanly by name or UID', () => {
+  const entry = reactionSummaryStore.upsert(9403, '❤️', 'Xumi', 'u-xumi');
+  reactionSummaryStore.upsert(9403, '❤️', 'Xumi', 'u-xumi');
+  reactionSummaryStore.upsert(9403, '❤️', 'Ngọc Hiếu', 'u-hieu');
+  reactionSummaryStore.upsert(9403, '❤️', 'Ngọc Hiếu', 'u-hieu');
+  assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×2 Xumi  ❤️ ×2 Ngọc Hiếu');
+
+  // Remove Ngọc Hiếu even if display name resolved differently later, via actorUid
+  reactionSummaryStore.removeActor(9403, 'Bạn', 'u-hieu');
+  assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×2 Xumi');
+
+  // Re-adding starts from ×1 instead of stacking onto the removed count
+  reactionSummaryStore.upsert(9403, '❤️', 'Ngọc Hiếu', 'u-hieu');
+  assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×2 Xumi  ❤️ Ngọc Hiếu');
+
+  // Removing every actor yields empty summary text
+  reactionSummaryStore.removeActor(9403, 'Xumi', 'u-xumi');
+  reactionSummaryStore.removeActor(9403, 'Ngọc Hiếu', 'u-hieu');
+  assert.equal(reactionSummaryStore.buildText(entry), '');
+});
+
 test('pollStore removes stale Telegram and UUID indexes when a poll is replaced', () => {
   pollStore.save({
     pollId: 9501,

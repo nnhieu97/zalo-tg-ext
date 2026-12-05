@@ -56,44 +56,36 @@ export interface NativeTelegramReactionInput {
 
 export type NativeTelegramReactionPlan =
   | { action: 'send'; actor: 'user' | 'bot'; emoji: string | null }
-  | { action: 'skip' }
-  | { action: 'summary' };
+  | { action: 'summary'; isRemove: boolean };
 
 /**
  * Decide how an incoming Zalo reaction event should be reflected on Telegram:
- * - Self reactions (`isSelfReaction`) use the User-bot client when ready so they
- *   appear as the user's own reaction rather than the peer's bot account, and
- *   never fall back to Bot native reactions (which would impersonate the peer).
- * - Peer reactions in 1-1 DMs (`threadType === 0`) use the Bot client natively
- *   (including `emoji: null` when `rIcon === ''` clears a reaction).
- * - Other events either fall through to the named summary reply (adds) or skip
- *   silently (removals).
+ * - In 1-1 DMs (`threadType === 0` with `dmNativeReaction`):
+ *   - Self reactions (`isSelfReaction`) use the User-bot client when ready so
+ *     they appear as the user's own reaction rather than the peer's bot account,
+ *     and never fall back to Bot native reactions (which would impersonate the peer).
+ *   - Peer reactions use the Bot client natively (including `emoji: null` on remove).
+ * - In Groups (`threadType === 1`) and any non-native fallback: ALL reactions
+ *   (including self reactions and removals) go through the single aggregated
+ *   summary reply message (`reactionSummaryStore`) per Telegram message.
  */
 export function resolveNativeTelegramReactionPlan(
   input: NativeTelegramReactionInput,
 ): NativeTelegramReactionPlan {
   const isRemove = !input.rIcon;
 
-  if (input.isSelfReaction) {
-    if (input.dmNativeReaction && input.userClientReady) {
-      if (isRemove) {
-        return { action: 'send', actor: 'user', emoji: null };
-      }
-      if (input.tgReaction) {
-        return { action: 'send', actor: 'user', emoji: input.tgReaction };
-      }
-    }
-    return isRemove ? { action: 'skip' } : { action: 'summary' };
-  }
-
   if (input.threadType === 0 && input.dmNativeReaction) {
-    if (isRemove) {
-      return { action: 'send', actor: 'bot', emoji: null };
+    if (input.isSelfReaction) {
+      if (input.userClientReady) {
+        if (isRemove) return { action: 'send', actor: 'user', emoji: null };
+        if (input.tgReaction) return { action: 'send', actor: 'user', emoji: input.tgReaction };
+      }
+      return { action: 'summary', isRemove };
     }
-    if (input.tgReaction) {
-      return { action: 'send', actor: 'bot', emoji: input.tgReaction };
-    }
+
+    if (isRemove) return { action: 'send', actor: 'bot', emoji: null };
+    if (input.tgReaction) return { action: 'send', actor: 'bot', emoji: input.tgReaction };
   }
 
-  return isRemove ? { action: 'skip' } : { action: 'summary' };
+  return { action: 'summary', isRemove };
 }

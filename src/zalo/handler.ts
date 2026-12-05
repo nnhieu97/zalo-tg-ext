@@ -2235,14 +2235,11 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         return;
       }
 
-      // Native Telegram reactions:
-      // - Self reactions (`isSelfReaction`) use the User-bot client when ready so
-      //   they appear from the user themselves rather than the peer's bot account,
-      //   and never fall back to the Bot client for native reactions.
-      // - Peer reactions in 1-1 DMs (`type === 0`) use the Bot client natively
-      //   (including clearing via `emoji: null` when `rIcon === ''`).
-      // - Group peer reactions, unmapped icons, and unavailable User-bot adds
-      //   fall through to the named summary reply; unmapped removals skip cleanly.
+      // Native Telegram reactions apply only to 1-1 DMs (`type === 0` when
+      // `dmNativeReaction` is enabled): User-bot for self, Bot for peer.
+      // In Group chats (`type === 1`) ALL reactions—including self—use the
+      // aggregated summary reply message (`❤️ ×3 Xumi  ❤️ ×5 Ngọc Hiếu`), and
+      // removals (`rIcon === ''`) update or delete that summary message.
       const plan = resolveNativeTelegramReactionPlan({
         threadType: type,
         isSelfReaction,
@@ -2251,8 +2248,6 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         dmNativeReaction: config.zalo.dmNativeReaction,
         userClientReady: isUserClientReady(),
       });
-
-      if (plan.action === 'skip') return;
 
       if (plan.action === 'send') {
         const client = plan.actor === 'user' ? getUserClient() : getBotClient();
@@ -2294,20 +2289,44 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         type === 1 ? zaloId : undefined,
       );
 
-      // Aggregate reactions: update the summary entry then debounce send/edit
-      const entry = reactionSummaryStore.upsert(tgMsgId, emoji, actorName);
+      // Aggregate reactions: update or remove actor, then debounce send/edit/delete
+      const entry = isRemove
+        ? reactionSummaryStore.removeActor(tgMsgId, actorName, actorUid || undefined)
+        : reactionSummaryStore.upsert(tgMsgId, emoji, actorName, actorUid || undefined);
+      if (!entry) return;
 
       if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
       entry.debounceTimer = setTimeout(async () => {
         entry.debounceTimer = null;
         const text = reactionSummaryStore.buildText(entry);
-        if (!text) return;
+        if (!text) {
+          // All reactions cleared on Zalo → delete existing Telegram summary reply if any
+          if (entry.summaryTgMsgId !== null) {
+            const msgToDelete = entry.summaryTgMsgId;
+            reactionSummaryStore.clear(tgMsgId);
+            await tgQueue(() =>
+              getBotClient().deleteMessagesById(config.telegram.groupId, [msgToDelete]),
+            ).catch((delErr) => {
+              console.warn('[ZaloHandler] Failed to delete empty reaction summary:', delErr);
+            });
+          } else {
+            reactionSummaryStore.clear(tgMsgId);
+          }
+          return;
+        }
         // Skip if text hasn't changed (same person reacting fires multiple events)
         if (text === entry.lastSentText) return;
         try {
           if (entry.summaryTgMsgId === null) {
             // First reaction: send a new reply message
             const sent = await sendBotText(text, { threadId: topicId, replyTo: tgMsgId });
+            if (!reactionSummaryStore.buildText(entry)) {
+              reactionSummaryStore.clear(tgMsgId);
+              await tgQueue(() =>
+                getBotClient().deleteMessagesById(config.telegram.groupId, [sent.id]),
+              ).catch(() => undefined);
+              return;
+            }
             reactionSummaryStore.setSummaryMsgId(tgMsgId, sent.id);
             entry.lastSentText = text;
           } else {
