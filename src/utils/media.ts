@@ -312,6 +312,66 @@ export async function convertToM4a(inputPath: string): Promise<string> {
   return outputPath;
 }
 
+/** Parse the last ffmpeg `time=HH:MM:SS.xx` or `Duration: HH:MM:SS.xx` in seconds. */
+export function parseFfmpegDurationSeconds(stderr: string): number | undefined {
+  let match: RegExpExecArray | null = null;
+  const timeRe = /time=(\d+):(\d+):(\d+(?:\.\d+)?)/g;
+  let m: RegExpExecArray | null;
+  while ((m = timeRe.exec(stderr)) !== null) match = m;
+  if (!match) {
+    match = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(stderr);
+  }
+  if (!match) return undefined;
+  const hrs = Number(match[1]);
+  const mins = Number(match[2]);
+  const secs = Number(match[3]);
+  const total = hrs * 3600 + mins * 60 + secs;
+  return Number.isFinite(total) && total > 0 ? Math.max(1, Math.round(total)) : undefined;
+}
+
+/** Return true if a byte header starts with an Ogg container carrying OpusHead. */
+export function isOggOpusBuffer(chunk: Uint8Array): boolean {
+  if (chunk.length < 36) return false;
+  return chunk[0] === 0x4f && chunk[1] === 0x67 && chunk[2] === 0x67 && chunk[3] === 0x53 // OggS
+    && Buffer.from(chunk.subarray(28, 36)).toString('ascii') === 'OpusHead';
+}
+
+/** Return true if the file on disk is already an OGG Opus stream required for TG voice waveforms. */
+export async function isOggOpusFile(filePath: string): Promise<boolean> {
+  try {
+    const data = await readFile(filePath);
+    return isOggOpusBuffer(data);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Convert an audio file (e.g. Zalo .m4a/.aac) into OGG Opus (.ogg) so Telegram
+ * MTProto renders it as a native waveform voice bubble instead of an audio track.
+ */
+export async function convertToOggOpus(inputPath: string): Promise<{ path: string; duration?: number }> {
+  mkdirSync(TMP_DIR, { recursive: true });
+  const outputPath = uniqueTempName('voice', '.ogg');
+  let stderr = '';
+  await new Promise<void>((resolve, reject) => {
+    const ff = spawn('ffmpeg', [
+      '-y', '-i', inputPath,
+      '-c:a', 'libopus', '-b:a', '32k', '-vbr', 'on', '-ac', '1', '-ar', '48000',
+      '-vn', '-f', 'ogg', outputPath,
+    ]);
+    ff.stderr?.on('data', chunk => { stderr += String(chunk).slice(-2_000); });
+    ff.on('close', code => code === 0
+      ? resolve()
+      : reject(new Error(`ffmpeg opus exit ${code}: ${stderr.trim().slice(-300)}`)));
+    ff.on('error', reject);
+  });
+  return {
+    path: outputPath,
+    duration: parseFfmpegDurationSeconds(stderr),
+  };
+}
+
 /**
  * Convert a WebM video (e.g. Telegram video sticker) to GIF using ffmpeg.
  * Returns the path to the output GIF (caller must clean it up).

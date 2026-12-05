@@ -1368,6 +1368,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         const url = media.href;
         if (!url) { console.warn('[ZaloHandler] Voice: no URL found in content:', media); return; }
         const ext = path.extname(url.split('?')[0] ?? '').toLowerCase() || '.m4a';
+        console.log(`[Zalo→TG] Voice download: topic=${topicId}`);
         let localPath: string;
         try {
           localPath = await (earlyDlPromise ?? downloadToTemp(url, `voice_${Date.now()}${ext}`));
@@ -1380,6 +1381,8 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           return;
         }
         try {
+          const voiceSize = await getFileSize(localPath);
+          console.log(`[Zalo→TG] Voice upload: topic=${topicId} path=${localPath} size=${formatBytes(voiceSize)}`);
           const sent = await sendTg(
             (client, wrapSend) => sendVoiceFile(client, config.telegram.groupId, localPath, {
               ...tgOpts,
@@ -1388,8 +1391,8 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
             { preferUser: msg.isSelf, threadId: topicId },
           );
           saveTgMapping(sent);
-          console.log(`[Zalo→TG] Voice sent: topic=${topicId} msgId=${sent.id}`);
-        } finally { await cleanTemp(localPath); }
+          console.log(`[Zalo→TG] Voice sent: topic=${topicId} msgId=${sent.id} size=${formatBytes(voiceSize)}`);
+        } finally { await cleanTemp(localPath, '[Zalo→TG]'); }
         return;
       }
 

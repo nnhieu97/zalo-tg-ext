@@ -6,6 +6,7 @@ import type { ZaloAPI } from '../zalo/types.js';
 import { config } from '../config.js';
 import {
   mediaGroupStore,
+  msgStore,
   pollStore,
   sentMsgStore,
   store,
@@ -509,24 +510,70 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
 
       // ── 6. Voice ───────────────────────────────────────────────────────────
       if (media.type === 'voice') {
-        const oggPath = await downloadTelegramMediaToTemp(bot, media, `voice_${msg.id}.ogg`);
-        const m4aPath = await convertToM4a(oggPath);
-        await cleanTemp(oggPath);
+        const fname = `voice_${msg.id}.ogg`;
+        console.log(`[TG→Zalo] Voice download: topic=${topicId} file="${fname}"${media.fileSize ? ` size=${formatBytes(media.fileSize)}` : ''}`);
+        const oggPath = await downloadTelegramMediaToTemp(bot, media, fname);
+        let m4aPath: string | undefined;
+        let sentViaVoice = false;
 
-        sentMsgStore.markSending(zaloId);
         try {
-          const uploaded = await zaloApiWithRetry(
-            () => api.uploadAttachment([m4aPath], zaloId, threadType),
-          );
-          const voiceUrl = (uploaded[0] as { fileUrl?: string } | undefined)?.fileUrl;
-          if (voiceUrl) {
-            const resp = await zaloApiWithRetry(() => api.sendVoice({ voiceUrl }, zaloId, threadType));
-            sentMsgStore.save(msg.id, { msgIds: [resp.msgId], zaloId, threadType });
-            return;
+          m4aPath = await convertToM4a(oggPath);
+          const m4aSize = await getFileSize(m4aPath);
+          console.log(`[TG→Zalo] Voice upload: topic=${topicId} path=${m4aPath} size=${formatBytes(m4aSize)}`);
+
+          sentMsgStore.markSending(zaloId);
+          try {
+            const uploaded = await zaloApiWithRetry(
+              () => api.uploadAttachment([m4aPath!], zaloId, threadType),
+            );
+            const voiceUrl = (uploaded[0] as { fileUrl?: string } | undefined)?.fileUrl;
+            if (!voiceUrl) throw new Error('No fileUrl returned from uploadAttachment');
+            const resp = await zaloApiWithRetry(() => api.sendVoice({ voiceUrl }, zaloId, threadType)) as {
+              msgId?: string | number;
+              message?: { msgId?: string | number };
+            };
+            const voiceMsgId = resp?.msgId ?? resp?.message?.msgId;
+            if (voiceMsgId != null && String(voiceMsgId).length > 0) {
+              sentMsgStore.save(msg.id, { msgIds: [voiceMsgId], zaloId, threadType });
+              const ownUid = String(api.getOwnId?.() ?? '');
+              msgStore.save(msg.id, [String(voiceMsgId)], {
+                msgId: String(voiceMsgId),
+                cliMsgId: '',
+                uidFrom: ownUid,
+                ts: String(Math.floor(Date.now() / 1000)),
+                msgType: 'webchat',
+                content: '[Voice]',
+                ttl: 0,
+                zaloId,
+                threadType,
+              });
+            }
+            sentViaVoice = true;
+            console.log(`[TG→Zalo] Voice sent: topic=${topicId} zaloMsgId=${voiceMsgId ?? '?'} size=${formatBytes(m4aSize)}`);
+          } finally {
+            sentMsgStore.unmarkSending(zaloId);
           }
+        } catch (err) {
+          console.warn('[TG→Zalo] Voice convert/send failed, falling back to attachment:', err);
+          const fallbackPath = m4aPath ?? oggPath;
+          const fallbackSize = await getFileSize(fallbackPath);
+          await sendAttachmentsToZalo(
+            api,
+            msg,
+            [fallbackPath],
+            '',
+            [],
+            zaloId,
+            threadType,
+            replyToMsgId,
+            fallbackPath === m4aPath ? [oggPath] : [],
+            { kind: 'VoiceFallback', topicId, sizeBytes: fallbackSize },
+          );
+          return;
         } finally {
-          sentMsgStore.unmarkSending(zaloId);
-          await cleanTemp(m4aPath);
+          await cleanTemp(oggPath, '[TG→Zalo]');
+          if (m4aPath && sentViaVoice) await cleanTemp(m4aPath, '[TG→Zalo]');
+          else if (m4aPath && !sentViaVoice) await cleanTemp(m4aPath);
         }
         return;
       }

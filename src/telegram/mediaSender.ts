@@ -10,7 +10,13 @@ import {
 import { mkdirSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
-import { sanitizeFileName, telegramMediaBatches } from '../utils/media.js';
+import {
+  cleanTemp,
+  convertToOggOpus,
+  isOggOpusFile,
+  sanitizeFileName,
+  telegramMediaBatches,
+} from '../utils/media.js';
 import { getSharedTempDir } from '../utils/sharedTemp.js';
 import { toMtcuteHtml } from './html.js';
 
@@ -51,6 +57,7 @@ export interface TgSendOptions {
   fileName?: string;
   title?: string;
   address?: string;
+  duration?: number;
   disableWebPreview?: boolean;
   replyMarkup?: ReplyMarkup;
   /** Optional wrapper applied ONLY to the final send RPC (after file upload). */
@@ -228,18 +235,37 @@ export async function sendVoiceFile(
   localPath: string,
   opts: TgSendOptions = {},
 ): Promise<Message> {
-  const fileName = opts.fileName ?? path.basename(localPath);
-  const uploaded = await uploadLocalFile(client, localPath, fileName);
-  const wrap = opts.wrapSend ?? directSend;
-  return wrap(() =>
-    client.sendMedia(
-      chatId,
-      InputMedia.voice(uploaded, {
-        caption: opts.caption ? toMtcuteHtml(opts.caption) : undefined,
-      }),
-      buildSendParams(opts),
-    ),
-  );
+  const alreadyOpus = await isOggOpusFile(localPath);
+  let uploadPath = localPath;
+  let convertedPath: string | undefined;
+  let duration = opts.duration;
+
+  if (!alreadyOpus) {
+    const converted = await convertToOggOpus(localPath);
+    convertedPath = converted.path;
+    uploadPath = converted.path;
+    duration ??= converted.duration;
+  }
+
+  try {
+    const fileName = alreadyOpus
+      ? (opts.fileName ?? (path.basename(localPath).endsWith('.ogg') ? path.basename(localPath) : `voice_${Date.now()}.ogg`))
+      : `voice_${Date.now()}.ogg`;
+    const uploaded = await uploadLocalFile(client, uploadPath, fileName);
+    const wrap = opts.wrapSend ?? directSend;
+    return await wrap(() =>
+      client.sendMedia(
+        chatId,
+        InputMedia.voice(uploaded, {
+          duration,
+          caption: opts.caption ? toMtcuteHtml(opts.caption) : undefined,
+        }),
+        buildSendParams(opts),
+      ),
+    );
+  } finally {
+    if (convertedPath) await cleanTemp(convertedPath);
+  }
 }
 
 export async function sendAnimationFile(

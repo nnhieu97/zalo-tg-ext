@@ -17,6 +17,8 @@ const {
   downloadToTemp,
   downloadToTempFromCandidates,
   getSpriteSheetLayout,
+  isOggOpusBuffer,
+  parseFfmpegDurationSeconds,
   sanitizeFileName,
   telegramMediaBatches,
 } = await import('../src/utils/media.js');
@@ -135,4 +137,25 @@ test('downloadToTempFromCandidates falls back when the preferred URL is unavaila
 
 test('cleanTemp is idempotent for missing paths', async () => {
   await cleanTemp(path.join(os.tmpdir(), `missing-${process.pid}-${Date.now()}`));
+});
+
+test('isOggOpusBuffer detects OggS + OpusHead and rejects M4A/short buffers', () => {
+  const valid = Buffer.alloc(40);
+  valid.write('OggS', 0, 'ascii');
+  valid.write('OpusHead', 28, 'ascii');
+  assert.equal(isOggOpusBuffer(valid), true);
+
+  const mp4 = Buffer.alloc(40);
+  mp4.write('ftypM4A ', 4, 'ascii');
+  assert.equal(isOggOpusBuffer(mp4), false);
+  assert.equal(isOggOpusBuffer(Buffer.from('OggS')), false);
+});
+
+test('parseFfmpegDurationSeconds parses progress and header timestamps cleanly', () => {
+  assert.equal(
+    parseFfmpegDurationSeconds('Duration: 00:01:05.20, start: 0.0\nsize=12kB time=00:00:04.70 bitrate=20kbps'),
+    5,
+  );
+  assert.equal(parseFfmpegDurationSeconds('Duration: 00:00:00.40, bitrate: 32kbps'), 1);
+  assert.equal(parseFfmpegDurationSeconds('no timestamp'), undefined);
 });
