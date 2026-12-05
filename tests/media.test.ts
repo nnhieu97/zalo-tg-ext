@@ -19,6 +19,7 @@ const {
   getSpriteSheetLayout,
   isOggOpusBuffer,
   parseFfmpegDurationSeconds,
+  resampleWaveform,
   sanitizeFileName,
   telegramMediaBatches,
 } = await import('../src/utils/media.js');
@@ -158,4 +159,16 @@ test('parseFfmpegDurationSeconds parses progress and header timestamps cleanly',
   );
   assert.equal(parseFfmpegDurationSeconds('Duration: 00:00:00.40, bitrate: 32kbps'), 1);
   assert.equal(parseFfmpegDurationSeconds('no timestamp'), undefined);
+});
+
+test('resampleWaveform produces 100 bounded bars matching dynamic amplitude', () => {
+  assert.deepEqual(resampleWaveform([]), []);
+  assert.deepEqual(resampleWaveform([0, 0, 0], 10), Array(10).fill(0));
+
+  const samples = Array.from({ length: 200 }, (_, i) => (i >= 100 ? 1000 : 100));
+  const bars = resampleWaveform(samples, 100);
+  assert.equal(bars.length, 100);
+  assert.ok(bars.every((b) => Number.isInteger(b) && b >= 0 && b <= 31));
+  assert.ok(bars[10]! < bars[80]!);
+  assert.equal(bars[80], 31);
 });

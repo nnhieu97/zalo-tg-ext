@@ -14,6 +14,7 @@ import {
   cleanTemp,
   convertToOggOpus,
   isOggOpusFile,
+  probeOggOpusInfo,
   sanitizeFileName,
   telegramMediaBatches,
 } from '../utils/media.js';
@@ -58,6 +59,7 @@ export interface TgSendOptions {
   title?: string;
   address?: string;
   duration?: number;
+  waveform?: number[];
   disableWebPreview?: boolean;
   replyMarkup?: ReplyMarkup;
   /** Optional wrapper applied ONLY to the final send RPC (after file upload). */
@@ -239,12 +241,20 @@ export async function sendVoiceFile(
   let uploadPath = localPath;
   let convertedPath: string | undefined;
   let duration = opts.duration;
+  let waveform = opts.waveform;
 
   if (!alreadyOpus) {
     const converted = await convertToOggOpus(localPath);
     convertedPath = converted.path;
     uploadPath = converted.path;
     duration ??= converted.duration;
+    waveform ??= converted.waveform;
+  } else if (duration === undefined || waveform === undefined) {
+    try {
+      const probed = await probeOggOpusInfo(localPath);
+      duration ??= probed.duration;
+      waveform ??= probed.waveform;
+    } catch { /* proceed with upload even if probe fails */ }
   }
 
   try {
@@ -258,6 +268,7 @@ export async function sendVoiceFile(
         chatId,
         InputMedia.voice(uploaded, {
           duration,
+          ...(waveform && waveform.length > 0 ? { waveform } : {}),
           caption: opts.caption ? toMtcuteHtml(opts.caption) : undefined,
         }),
         buildSendParams(opts),

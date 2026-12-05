@@ -646,6 +646,32 @@ async function sendStaticStickerWithFallback(
   );
 }
 
+/** Deliver a Zalo voice note via native voice bubble, falling back to document if rejected or conversion fails. */
+async function sendVoiceWithFallback(
+  localPath: string,
+  options: TgSendOptions,
+  fileName: string,
+  preferUser = false,
+): Promise<Message> {
+  try {
+    return await sendTg(
+      (client, wrapSend) => sendVoiceFile(client, config.telegram.groupId, localPath, { ...options, wrapSend }),
+      { preferUser, threadId: options.threadId },
+    );
+  } catch (voiceErr) {
+    console.warn('[ZaloHandler] Voice send failed; falling back to document:', voiceErr);
+  }
+
+  return sendTg(
+    (client, wrapSend) => sendDocumentFile(client, config.telegram.groupId, localPath, {
+      ...options,
+      fileName: sanitizeFileName(fileName),
+      wrapSend,
+    }),
+    { preferUser, threadId: options.threadId },
+  );
+}
+
 // ── Poll helpers ─────────────────────────────────────────────────────────────
 
 import type { PollOptions } from 'zca-js';
@@ -1383,12 +1409,11 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         try {
           const voiceSize = await getFileSize(localPath);
           console.log(`[Zalo→TG] Voice upload: topic=${topicId} path=${localPath} size=${formatBytes(voiceSize)}`);
-          const sent = await sendTg(
-            (client, wrapSend) => sendVoiceFile(client, config.telegram.groupId, localPath, {
-              ...tgOpts,
-              wrapSend,
-            }),
-            { preferUser: msg.isSelf, threadId: topicId },
+          const sent = await sendVoiceWithFallback(
+            localPath,
+            tgOpts,
+            path.basename(localPath),
+            msg.isSelf,
           );
           saveTgMapping(sent);
           console.log(`[Zalo→TG] Voice sent: topic=${topicId} msgId=${sent.id} size=${formatBytes(voiceSize)}`);

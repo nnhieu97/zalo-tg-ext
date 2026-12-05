@@ -346,21 +346,130 @@ export async function isOggOpusFile(filePath: string): Promise<boolean> {
   }
 }
 
+/** Downsample raw amplitude buckets into `barCount` Telegram waveform bars (0..31). */
+export function resampleWaveform(buckets: readonly number[], barCount = 100): number[] {
+  if (buckets.length === 0 || barCount < 1) return [];
+  const raw = new Array<number>(barCount);
+  let maxVal = 0;
+
+  for (let i = 0; i < barCount; i++) {
+    const start = Math.floor((i * buckets.length) / barCount);
+    const end = Math.max(start + 1, Math.floor(((i + 1) * buckets.length) / barCount));
+    let peak = 0;
+    for (let j = start; j < end && j < buckets.length; j++) {
+      if (buckets[j]! > peak) peak = buckets[j]!;
+    }
+    raw[i] = peak;
+    if (peak > maxVal) maxVal = peak;
+  }
+
+  if (maxVal <= 0) return raw.fill(0);
+  return raw.map((val) => Math.min(31, Math.max(0, Math.round(Math.pow(val / maxVal, 0.7) * 31))));
+}
+
 /**
- * Convert an audio file (e.g. Zalo .m4a/.aac) into OGG Opus (.ogg) so Telegram
- * MTProto renders it as a native waveform voice bubble instead of an audio track.
+ * Bounded-memory streaming collector that reads 16-bit LE mono PCM chunks
+ * and computes a 100-bar Telegram waveform (0..31) in a single pass.
  */
-export async function convertToOggOpus(inputPath: string): Promise<{ path: string; duration?: number }> {
-  mkdirSync(TMP_DIR, { recursive: true });
-  const outputPath = uniqueTempName('voice', '.ogg');
+function createWaveformCollector() {
+  const MAX_BLOCKS = 4096;
+  const blocks: number[] = [];
+  let stride = 16; // 2 ms per block at 8 kHz
+  let sumSq = 0;
+  let count = 0;
+  let leftoverByte: number | null = null;
+
+  const pushSample = (sample: number) => {
+    sumSq += sample * sample;
+    count++;
+    if (count >= stride) {
+      blocks.push(Math.sqrt(sumSq / count));
+      sumSq = 0;
+      count = 0;
+      if (blocks.length >= MAX_BLOCKS) {
+        const half = blocks.length >> 1;
+        for (let i = 0; i < half; i++) {
+          blocks[i] = Math.hypot(blocks[2 * i]!, blocks[2 * i + 1]!) / Math.SQRT2;
+        }
+        blocks.length = half;
+        stride *= 2;
+      }
+    }
+  };
+
+  return {
+    push(chunk: Buffer): void {
+      let offset = 0;
+      if (leftoverByte !== null && chunk.length > 0) {
+        const val = Buffer.from([leftoverByte, chunk[0]!]).readInt16LE(0);
+        pushSample(val);
+        leftoverByte = null;
+        offset = 1;
+      }
+      for (; offset + 1 < chunk.length; offset += 2) {
+        pushSample(chunk.readInt16LE(offset));
+      }
+      if (offset < chunk.length) {
+        leftoverByte = chunk[offset]!;
+      }
+    },
+    finish(): number[] | undefined {
+      if (count > 0) {
+        blocks.push(Math.sqrt(sumSq / count));
+        sumSq = 0;
+        count = 0;
+      }
+      return blocks.length > 0 ? resampleWaveform(blocks, 100) : undefined;
+    },
+  };
+}
+
+/**
+ * Extract duration (seconds) and 100-bar waveform (0..31) from an existing
+ * OGG Opus file without re-encoding.
+ */
+export async function probeOggOpusInfo(
+  inputPath: string,
+): Promise<{ duration?: number; waveform?: number[] }> {
+  const collector = createWaveformCollector();
   let stderr = '';
   await new Promise<void>((resolve, reject) => {
     const ff = spawn('ffmpeg', [
       '-y', '-i', inputPath,
-      '-c:a', 'libopus', '-b:a', '32k', '-vbr', 'on', '-ac', '1', '-ar', '48000',
-      '-vn', '-f', 'ogg', outputPath,
-    ]);
-    ff.stderr?.on('data', chunk => { stderr += String(chunk).slice(-2_000); });
+      '-ac', '1', '-ar', '8000', '-vn', '-f', 's16le', 'pipe:1',
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    ff.stdout.on('data', (chunk: Buffer) => collector.push(chunk));
+    ff.stderr.on('data', (chunk) => { stderr += String(chunk).slice(-2_000); });
+    ff.on('close', (code) => code === 0
+      ? resolve()
+      : reject(new Error(`ffmpeg probe exit ${code}: ${stderr.trim().slice(-300)}`)));
+    ff.on('error', reject);
+  });
+  return {
+    duration: parseFfmpegDurationSeconds(stderr),
+    waveform: collector.finish(),
+  };
+}
+
+/**
+ * Convert an audio file (e.g. Zalo .m4a/.aac) into OGG Opus (.ogg) AND compute
+ * its duration + real 100-bar waveform in a single ffmpeg pass.
+ */
+export async function convertToOggOpus(
+  inputPath: string,
+): Promise<{ path: string; duration?: number; waveform?: number[] }> {
+  mkdirSync(TMP_DIR, { recursive: true });
+  const outputPath = uniqueTempName('voice', '.ogg');
+  const collector = createWaveformCollector();
+  let stderr = '';
+  await new Promise<void>((resolve, reject) => {
+    const ff = spawn('ffmpeg', [
+      '-y', '-i', inputPath,
+      '-c:a', 'libopus', '-b:a', '32k', '-vbr', 'on', '-ac', '1', '-ar', '48000', '-vn', '-f', 'ogg', outputPath,
+      '-ac', '1', '-ar', '8000', '-vn', '-f', 's16le', 'pipe:1',
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    ff.stdout.on('data', (chunk: Buffer) => collector.push(chunk));
+    ff.stderr.on('data', (chunk) => { stderr += String(chunk).slice(-2_000); });
     ff.on('close', code => code === 0
       ? resolve()
       : reject(new Error(`ffmpeg opus exit ${code}: ${stderr.trim().slice(-300)}`)));
@@ -369,6 +478,7 @@ export async function convertToOggOpus(inputPath: string): Promise<{ path: strin
   return {
     path: outputPath,
     duration: parseFfmpegDurationSeconds(stderr),
+    waveform: collector.finish(),
   };
 }
 

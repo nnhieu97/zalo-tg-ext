@@ -69,13 +69,13 @@ function prepareZaloTextAndMentions(
   return { text, mentions };
 }
 
-/** Track sent Zalo message ID(s) in sentMsgStore. */
+/** Track sent Zalo message ID(s) in sentMsgStore; returns false when Zalo confirmed zero msgIds. */
 function recordSentMessage(
   tgMsgId: number,
   resp: SendMessageResponse | null | undefined,
   zaloId: string,
   threadType: 0 | 1,
-): void {
+): boolean {
   const msgIds: (string | number)[] = [];
   if (resp?.message?.msgId !== undefined) msgIds.push(resp.message.msgId);
   for (const att of resp?.attachment ?? []) {
@@ -83,7 +83,37 @@ function recordSentMessage(
   }
   if (msgIds.length > 0) {
     sentMsgStore.save(tgMsgId, { msgIds, zaloId, threadType });
+    return true;
   }
+  return false;
+}
+
+/** Upload an audio attachment with timeout and retry when zca-js returns empty results. */
+async function uploadVoiceAttachmentWithRetry(
+  api: ZaloAPI,
+  filePath: string,
+  zaloId: string,
+  threadType: 0 | 1,
+): Promise<string> {
+  const UPLOAD_TIMEOUT_MS = 30_000;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const uploaded = await zaloApiWithRetry(() =>
+      Promise.race([
+        api.uploadAttachment([filePath], zaloId, threadType),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('uploadAttachment timed out after 30s')), UPLOAD_TIMEOUT_MS);
+        }),
+      ]).finally(() => { if (timer) clearTimeout(timer); }),
+    );
+    const first = uploaded[0] as { fileUrl?: string; url?: string } | undefined;
+    const voiceUrl = first?.fileUrl ?? first?.url;
+    if (voiceUrl) return voiceUrl;
+
+    console.warn(`[TG→Zalo] uploadAttachment returned no fileUrl (attempt ${attempt}/2):`, JSON.stringify(uploaded));
+    if (attempt < 2) await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error('No fileUrl returned from uploadAttachment');
 }
 
 /** Send one or more local attachments to Zalo with transient retry + cleanup. */
@@ -115,7 +145,9 @@ async function sendAttachmentsToZalo(
         threadType,
       ),
     );
-    recordSentMessage(msg.id, resp, zaloId, threadType);
+    if (!recordSentMessage(msg.id, resp, zaloId, threadType)) {
+      throw new Error('Zalo upload/send returned no msgId (uploadAttachment empty)');
+    }
     if (logMeta) {
       const zaloMsgId = resp?.attachment?.[0]?.msgId ?? resp?.message?.msgId ?? '';
       const sizeStr = logMeta.sizeBytes ? ` size=${formatBytes(logMeta.sizeBytes)}` : '';
@@ -523,11 +555,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
 
           sentMsgStore.markSending(zaloId);
           try {
-            const uploaded = await zaloApiWithRetry(
-              () => api.uploadAttachment([m4aPath!], zaloId, threadType),
-            );
-            const voiceUrl = (uploaded[0] as { fileUrl?: string } | undefined)?.fileUrl;
-            if (!voiceUrl) throw new Error('No fileUrl returned from uploadAttachment');
+            const voiceUrl = await uploadVoiceAttachmentWithRetry(api, m4aPath!, zaloId, threadType);
             const resp = await zaloApiWithRetry(() => api.sendVoice({ voiceUrl }, zaloId, threadType)) as {
               msgId?: string | number;
               message?: { msgId?: string | number };
