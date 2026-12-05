@@ -878,8 +878,11 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     if (msg.chat.id !== config.telegram.groupId) return;
     const topicId = getTopicId(msg);
     if (!await requireTelegramOperator(msg, 'kiểm tra cập nhật')) return;
-    await triggerUpdateCheck();
-    void topicId;
+    console.log(`[Telegram] /update requested by user=${msg.sender.id}`);
+    const found = await triggerUpdateCheck(topicId);
+    if (!found) {
+      await sendBotHtml(config.telegram.groupId, '✅ Bridge đã ở phiên bản mới nhất.', { replyTo: topicId });
+    }
   });
 
   // /admin

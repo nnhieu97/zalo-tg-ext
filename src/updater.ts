@@ -21,20 +21,31 @@ function gitExec(cmd: string): string {
   return execSync(cmd, { cwd: PROJECT_ROOT, stdio: 'pipe' }).toString().trim();
 }
 
-function getNewCommit(): string | null {
+function getTargetBranch(): string {
   try {
-    gitExec('git fetch origin main --quiet');
-    const behind = gitExec('git log HEAD..origin/main --oneline');
-    if (!behind) return null;
-    return gitExec('git rev-parse --short origin/main');
+    const branch = gitExec('git rev-parse --abbrev-ref HEAD');
+    return branch && branch !== 'HEAD' ? branch : 'main';
   } catch {
-    return null;
+    return 'main';
   }
 }
 
-function getChangelog(): string {
+function getNewCommit(): { branch: string; commit: string | null } {
+  const branch = getTargetBranch();
   try {
-    return gitExec('git log HEAD..origin/main --oneline --no-merges');
+    gitExec(`git fetch origin ${branch} --quiet`);
+    const behind = gitExec(`git log HEAD..origin/${branch} --oneline`);
+    if (!behind) return { branch, commit: null };
+    return { branch, commit: gitExec(`git rev-parse --short origin/${branch}`) };
+  } catch (err) {
+    console.warn(`[Updater] Failed to check updates on branch ${branch}:`, err instanceof Error ? err.message : String(err));
+    return { branch, commit: null };
+  }
+}
+
+function getChangelog(branch: string): string {
+  try {
+    return gitExec(`git log HEAD..origin/${branch} --oneline --no-merges`);
   } catch {
     return '';
   }
@@ -68,7 +79,8 @@ export function registerUpdaterCallbacks(dp: Dispatcher): void {
       await upd.answer({ text: '⏳ Đang cập nhật...' }).catch(() => undefined);
       await editStatus('⏳ <b>Đang cập nhật...</b>\n\ngit pull...');
 
-      execSync('git pull --rebase --autostash origin main', { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 120_000 });
+      const branch = getTargetBranch();
+      execSync(`git pull --rebase --autostash origin ${branch}`, { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 120_000 });
       await editStatus('⏳ <b>Đang cập nhật...</b>\n\n✅ git pull\nnpm install...');
 
       execSync('npm install', { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 180_000 });
@@ -101,9 +113,9 @@ export function startUpdateChecker(): void {
   _checkerStarted = true;
 
   const autoCheck = async () => {
-    const commit = getNewCommit();
+    const { branch, commit } = getNewCommit();
     if (!commit || _notifiedCommit === commit) return;
-    await sendUpdateNotification(commit);
+    await sendUpdateNotification(commit, branch);
   };
 
   setTimeout(() => { void autoCheck(); }, 60_000);
@@ -111,9 +123,9 @@ export function startUpdateChecker(): void {
 }
 
 /** Send update notification with inline buttons to the configured group. */
-async function sendUpdateNotification(commit: string): Promise<void> {
+async function sendUpdateNotification(commit: string, branch: string, threadId?: number): Promise<void> {
   _notifiedCommit = commit;
-  const changelog = getChangelog();
+  const changelog = getChangelog(branch);
   const body = changelog
     ? changelog.split('\n').slice(0, 10).map(l => `• ${escapeHtml(l)}`).join('\n')
     : '';
@@ -121,8 +133,9 @@ async function sendUpdateNotification(commit: string): Promise<void> {
     await sendHtmlText(
       getBotClient(),
       config.telegram.groupId,
-      `🔔 <b>Có bản cập nhật mới!</b> (<code>${commit}</code>)\n\n${body}`,
+      `🔔 <b>Có bản cập nhật mới trên nhánh <code>${escapeHtml(branch)}</code>!</b> (<code>${commit}</code>)\n\n${body}`,
       {
+        ...(threadId ? { threadId } : {}),
         replyMarkup: BotKeyboard.inline([[
           BotKeyboard.callback('🔄 Cập nhật ngay', 'upd:confirm'),
           BotKeyboard.callback('⏰ Để sau', 'upd:skip'),
@@ -139,9 +152,10 @@ async function sendUpdateNotification(commit: string): Promise<void> {
  * Manual trigger — call from /update command.
  * Returns true if a new update was found and notified.
  */
-export async function triggerUpdateCheck(): Promise<boolean> {
-  const commit = getNewCommit();
+export async function triggerUpdateCheck(threadId?: number): Promise<boolean> {
+  const { branch, commit } = getNewCommit();
+  console.log(`[Updater] Manual check (branch=${branch}): ${commit ? `new commit ${commit}` : 'up to date'}`);
   if (!commit) return false;
-  await sendUpdateNotification(commit);
+  await sendUpdateNotification(commit, branch, threadId);
   return true;
 }

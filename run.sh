@@ -38,10 +38,12 @@ while true; do
   fi
 
   if [ "$EXIT_CODE" = "42" ]; then
-    warn "update requested (code 42)"
-    
-    warn "updating · git pull --rebase --autostash origin main"
-    git pull --rebase --autostash origin main
+    BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)"
+    [ "$BRANCH" = "HEAD" ] && BRANCH="main"
+    warn "update requested (code 42 · branch $BRANCH)"
+
+    warn "updating · git pull --rebase --autostash origin $BRANCH"
+    git pull --rebase --autostash origin "$BRANCH"
     if [ $? -ne 0 ]; then
       warn "git pull failed · update aborted"
       exit 1
