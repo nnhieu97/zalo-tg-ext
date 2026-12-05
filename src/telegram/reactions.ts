@@ -8,7 +8,7 @@ import {
   sentMsgStore,
   tgReactionEchoStore,
 } from '../store.js';
-import { zaloApiWithRetry } from '../utils/zaloRetry.js';
+import { withZaloRetry } from '../utils/zaloRetry.js';
 import type { TelegramBridgeState } from './handlerContext.js';
 import { getUserSelfId } from './userClient.js';
 
@@ -99,8 +99,9 @@ export function registerReactions(dp: Dispatcher, state: TelegramBridgeState): v
     // 🙈 recall gesture on our own sent message
     if (added.includes('🙈') && sent && targetMsgId && targetCliMsgId && targetCliMsgId !== '0') {
       try {
-        await zaloApiWithRetry(
+        await withZaloRetry(
           () => api.undo({ msgId: targetMsgId, cliMsgId: targetCliMsgId }, sent.zaloId, sent.threadType),
+          'undo',
         );
         markRecalled(targetMsgId);
         await upd.client.deleteMessagesById(upd.chat.id, [upd.messageId]).catch(() => undefined);
@@ -122,12 +123,13 @@ export function registerReactions(dp: Dispatcher, state: TelegramBridgeState): v
 
     reactionEchoStore.mark(targetZaloId, targetMsgId, icon);
     try {
-      await zaloApiWithRetry(
+      await withZaloRetry(
         () => api.addReaction(icon, {
           data: { msgId: targetMsgId, cliMsgId: targetCliMsgId },
           threadId: targetZaloId,
           type: targetThreadType,
         }),
+        'addReaction',
       );
       console.log(
         icon === Reactions.NONE

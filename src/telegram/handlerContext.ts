@@ -14,7 +14,7 @@ import {
 } from '../store.js';
 import { escapeHtml } from '../utils/format.js';
 import { tgQueue } from '../utils/tgQueue.js';
-import { zaloApiWithRetry } from '../utils/zaloRetry.js';
+import { withZaloRetry } from '../utils/zaloRetry.js';
 import { getBotClient, isTelegramGroupAdmin } from './botClient.js';
 import { toMtcuteHtml } from './html.js';
 
@@ -283,7 +283,7 @@ export async function refreshPollScore(
 ): Promise<void> {
   const client = getBotClient();
   const detail = api
-    ? await zaloApiWithRetry(() => api.getPollDetail(entry.pollId)).catch(() => null)
+    ? await withZaloRetry(() => api.getPollDetail(entry.pollId), 'getPollDetail').catch(() => null)
     : null;
 
   const question = detail?.question || 'Bình chọn';
@@ -321,7 +321,7 @@ export async function refreshPollScore(
 /** Lock a poll on Zalo, close corresponding Telegram poll messages, and update scoreboard. */
 export async function doLockPoll(entry: PollEntry, api: ZaloAPI): Promise<void> {
   const client = getBotClient();
-  await zaloApiWithRetry(() => api.lockPoll(entry.pollId));
+  await withZaloRetry(() => api.lockPoll(entry.pollId), 'lockPoll');
   await tgQueue(() =>
     client.closePoll({ chatId: config.telegram.groupId, message: entry.tgPollMsgId }),
   ).catch(() => undefined);

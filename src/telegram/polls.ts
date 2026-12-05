@@ -1,6 +1,6 @@
 import type { Dispatcher } from '@mtcute/dispatcher';
 import { pollStore } from '../store.js';
-import { zaloApiWithRetry } from '../utils/zaloRetry.js';
+import { withZaloRetry } from '../utils/zaloRetry.js';
 import { doLockPoll, refreshPollScore, type TelegramBridgeState } from './handlerContext.js';
 
 /** Register Telegram poll state and vote sync handlers on the mtcute Dispatcher. */
@@ -26,7 +26,7 @@ export function registerPolls(dp: Dispatcher, state: TelegramBridgeState): void 
     if (optionIds.length === 0) return;
 
     try {
-      await zaloApiWithRetry(() => state.currentApi!.votePoll(entry.pollId, optionIds));
+      await withZaloRetry(() => state.currentApi!.votePoll(entry.pollId, optionIds), 'votePoll');
       await refreshPollScore(entry, state.currentApi);
     } catch (err) {
       console.error('[TG→Zalo] Failed to sync poll vote to Zalo:', err);

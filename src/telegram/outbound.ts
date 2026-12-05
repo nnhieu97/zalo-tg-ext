@@ -23,7 +23,7 @@ import {
   getFileSize,
   LARGE_MEDIA_LOG_BYTES,
 } from '../utils/media.js';
-import { isTransientNetworkError, zaloApiWithRetry } from '../utils/zaloRetry.js';
+import { isTransientNetworkError, withZaloRetry } from '../utils/zaloRetry.js';
 import { getBotClient } from './botClient.js';
 import { consumeSetupTextAndAdvance } from './setupWizard.js';
 import { downloadTelegramMediaToTemp, sendPollMedia } from './mediaSender.js';
@@ -121,13 +121,14 @@ async function uploadVoiceAttachmentWithRetry(
   const UPLOAD_TIMEOUT_MS = 30_000;
   for (let attempt = 1; attempt <= 2; attempt++) {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const uploaded = await zaloApiWithRetry(() =>
-      Promise.race([
+    const uploaded = await withZaloRetry(
+      () => Promise.race([
         api.uploadAttachment([filePath], zaloId, threadType),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error('uploadAttachment timed out after 30s')), UPLOAD_TIMEOUT_MS);
         }),
       ]).finally(() => { if (timer) clearTimeout(timer); }),
+      'uploadAttachment',
     );
     const first = uploaded[0] as { fileUrl?: string; url?: string } | undefined;
     const voiceUrl = first?.fileUrl ?? first?.url;
@@ -156,7 +157,7 @@ async function sendAttachmentsToZalo(
 
   sentMsgStore.markSending(zaloId);
   try {
-    const resp = await zaloApiWithRetry(
+    const resp = await withZaloRetry(
       () => api.sendMessage(
         {
           msg: caption,
@@ -167,6 +168,7 @@ async function sendAttachmentsToZalo(
         zaloId,
         threadType,
       ),
+      'sendMessage',
     );
     const recorded = recordSentMessage(
       msg.id,
@@ -240,7 +242,7 @@ async function flushMediaGroup(
     const quote = getZaloQuote(replyToMsgId, zaloId);
     sentMsgStore.markSending(zaloId);
     try {
-      const resp = await zaloApiWithRetry(
+      const resp = await withZaloRetry(
         () => api.sendMessage(
           {
             msg: caption,
@@ -251,6 +253,7 @@ async function flushMediaGroup(
           zaloId,
           threadType,
         ),
+        'sendMessage',
       );
       const primaryTgId = firstWithCaption?.tgMsgId ?? items[0]?.tgMsgId;
       if (primaryTgId) {
@@ -286,7 +289,7 @@ async function handleOutboundPoll(
   }
 
   try {
-    const created = await zaloApiWithRetry(
+    const created = await withZaloRetry(
       () => api.createPoll({
         question: poll.question,
         options: poll.answers.map((a) => a.text),
@@ -295,6 +298,7 @@ async function handleOutboundPoll(
         allowAddNewOption: poll.canAddAnswers,
         hideVotePreview: poll.hideResultsUntilClose,
       }, zaloId),
+      'createPoll',
     );
 
     const rawOptions = (created as { options?: Array<{ vote_option_id?: number; content?: string }> }).options ?? [];
@@ -363,10 +367,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
     if (sentMsgStore.isUserBotEcho(msg.id)) return;
 
     const entry = store.getEntryByTopic(topicId);
-    if (!entry) {
-      console.log(`[TG→Zalo] Skip outbound: unmapped topic=${topicId}`);
-      return;
-    }
+    if (!entry) return;
 
     const api = state.currentApi;
     if (!api) {
@@ -404,7 +405,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
             const chunkMentions = i === 0
               ? mentions.filter((m) => m.pos + m.len <= chunk.length)
               : undefined;
-            const resp = await zaloApiWithRetry(
+            const resp = await withZaloRetry(
               () => api.sendMessage(
                 {
                   msg: chunk,
@@ -414,9 +415,13 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
                 zaloId,
                 threadType,
               ),
+              'sendMessage',
             );
             if (i === 0) {
               firstZaloMsgId = recordSentMessage(msg.id, resp, zaloId, threadType, api, chunk)[0];
+              if (!firstZaloMsgId) {
+                console.warn('[TG→Zalo] sendMessage returned no msgId:', JSON.stringify(resp));
+              }
             }
           }
           console.log(`[TG→Zalo] Text sent: topic=${topicId} zaloMsgId=${firstZaloMsgId ?? '?'} len=${text.length}`);
@@ -537,14 +542,15 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
         if (thumbPath) {
           sentMsgStore.markSending(zaloId);
           try {
-            const uploaded = await zaloApiWithRetry(
+            const uploaded = await withZaloRetry(
               () => api.uploadAttachment([videoPath, thumbPath], zaloId, threadType),
+              'uploadAttachment',
             );
             const videoUp = uploaded.find((u: { fileType: string }) => u.fileType === 'video') as { fileUrl?: string } | undefined;
             const thumbUp = uploaded.find((u: { fileType: string }) => u.fileType === 'image') as { normalUrl?: string; thumbUrl?: string; hdUrl?: string } | undefined;
             const thumbnailUrl = thumbUp?.normalUrl ?? thumbUp?.hdUrl ?? thumbUp?.thumbUrl;
             if (videoUp?.fileUrl && thumbnailUrl) {
-              const resp = await zaloApiWithRetry(
+              const resp = await withZaloRetry(
                 () => api.sendVideo({
                   msg: preparedCaption.text,
                   videoUrl: videoUp.fileUrl!,
@@ -553,6 +559,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
                   height: media.height || undefined,
                   duration: media.duration ? Math.round(media.duration * 1000) : undefined,
                 }, zaloId, threadType),
+                'sendVideo',
               );
               recordSentMessage(
                 msg.id,
@@ -604,7 +611,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
           sentMsgStore.markSending(zaloId);
           try {
             const voiceUrl = await uploadVoiceAttachmentWithRetry(api, m4aPath!, zaloId, threadType);
-            const resp = await zaloApiWithRetry(() => api.sendVoice({ voiceUrl }, zaloId, threadType)) as {
+            const resp = await withZaloRetry(() => api.sendVoice({ voiceUrl }, zaloId, threadType), 'sendVoice') as {
               msgId?: string | number;
               message?: { msgId?: string | number };
             };
@@ -727,7 +734,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
         const text = `${label}https://maps.google.com/?q=${lat},${lng}`;
         sentMsgStore.markSending(zaloId);
         try {
-          const resp = await zaloApiWithRetry(() => api.sendMessage({ msg: text }, zaloId, threadType));
+          const resp = await withZaloRetry(() => api.sendMessage({ msg: text }, zaloId, threadType), 'sendMessage');
           const sentIds = recordSentMessage(msg.id, resp, zaloId, threadType, api, text);
           console.log(`[TG→Zalo] Location sent: topic=${topicId} zaloMsgId=${sentIds[0] ?? '?'}`);
         } finally {
@@ -742,7 +749,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
         const text = `👤 Danh bạ: ${fullName}\n📞 SĐT: ${media.phoneNumber}`;
         sentMsgStore.markSending(zaloId);
         try {
-          const resp = await zaloApiWithRetry(() => api.sendMessage({ msg: text }, zaloId, threadType));
+          const resp = await withZaloRetry(() => api.sendMessage({ msg: text }, zaloId, threadType), 'sendMessage');
           const sentIds = recordSentMessage(msg.id, resp, zaloId, threadType, api, text);
           console.log(`[TG→Zalo] Contact sent: topic=${topicId} zaloMsgId=${sentIds[0] ?? '?'}`);
         } finally {

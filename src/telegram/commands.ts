@@ -28,7 +28,7 @@ import {
   invalidateAppSession,
 } from '../zalo/appApi.js';
 import { escapeHtml } from '../utils/format.js';
-import { zaloApiWithRetry } from '../utils/zaloRetry.js';
+import { withZaloRetry } from '../utils/zaloRetry.js';
 import { tgQueue } from '../utils/tgQueue.js';
 import { triggerUpdateCheck } from '../updater.js';
 import { startSetupWizard, hasActiveSetup } from './setupWizard.js';
@@ -586,8 +586,9 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
       return;
     }
     try {
-      await zaloApiWithRetry(
+      await withZaloRetry(
         () => ctx.api.undo({ msgId, cliMsgId }, info.zaloId, info.threadType),
+        'undo',
       );
       markRecalled(msgId);
       await getBotClient().deleteMessagesById(config.telegram.groupId, [replyToMsgId]).catch(() => undefined);
