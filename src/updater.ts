@@ -1,16 +1,21 @@
-import { execSync } from 'child_process';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import type { Context, Telegraf, Telegram } from 'telegraf';
+import { execSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { BotKeyboard } from '@mtcute/node';
+import { filters, type Dispatcher } from '@mtcute/dispatcher';
 
 import { config } from './config.js';
 import { requestShutdown } from './lifecycle.js';
+import { getBotClient, isTelegramGroupAdmin } from './telegram/botClient.js';
+import { toMtcuteHtml } from './telegram/html.js';
+import { sendHtmlText } from './telegram/mediaSender.js';
 import { escapeHtml } from './utils/format.js';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 let _notifiedCommit: string | null = null;
 let _isUpdating = false;
+let _checkerStarted = false;
 
 function gitExec(cmd: string): string {
   return execSync(cmd, { cwd: PROJECT_ROOT, stdio: 'pipe' }).toString().trim();
@@ -35,130 +40,93 @@ function getChangelog(): string {
   }
 }
 
-export function startUpdateChecker(bot: Telegraf): void {
-
-  const isAdminCallback = async (ctx: Context): Promise<boolean> => {
-    const callbackQuery = ctx.callbackQuery;
-    const from = ctx.from;
-    const message = callbackQuery?.message;
-    if (!message || !from || message.chat.id !== config.telegram.groupId) return false;
-    try {
-      const member = await ctx.telegram.getChatMember(config.telegram.groupId, from.id);
-      return member.status === 'creator' || member.status === 'administrator';
-    } catch {
-      return false;
-    }
-  };
-
-  // ── Inline button handlers (must be registered before catch-all callback_query) ─
-  bot.action('upd:skip', async (ctx) => {
-    if (!await isAdminCallback(ctx)) {
-      await ctx.answerCbQuery('⛔ Chỉ admin Telegram mới có thể thao tác.', { show_alert: true }).catch(() => undefined);
+export function registerUpdaterCallbacks(dp: Dispatcher): void {
+  dp.onCallbackQuery(filters.equals('upd:skip'), async (upd) => {
+    if (upd.chat.id !== config.telegram.groupId || !(await isTelegramGroupAdmin(upd.user.id, upd.client))) {
+      await upd.answer({ text: '⛔ Chỉ admin Telegram mới có thể thao tác.', alert: true }).catch(() => undefined);
       return;
     }
-    await ctx.answerCbQuery('⏰ Đã huỷ').catch(() => undefined);
-    await ctx.deleteMessage().catch(() => undefined);
+    await upd.answer({ text: '⏰ Đã huỷ' }).catch(() => undefined);
+    await upd.client.deleteMessagesById(upd.chat.id, [upd.messageId]).catch(() => undefined);
   });
 
-  bot.action('upd:confirm', async (ctx) => {
-    if (!await isAdminCallback(ctx)) {
-      await ctx.answerCbQuery('⛔ Chỉ admin Telegram mới có thể cập nhật.', { show_alert: true }).catch(() => undefined);
+  dp.onCallbackQuery(filters.equals('upd:confirm'), async (upd) => {
+    if (upd.chat.id !== config.telegram.groupId || !(await isTelegramGroupAdmin(upd.user.id, upd.client))) {
+      await upd.answer({ text: '⛔ Chỉ admin Telegram mới có thể cập nhật.', alert: true }).catch(() => undefined);
       return;
     }
     if (_isUpdating) {
-      await ctx.answerCbQuery('⏳ Đang cập nhật...').catch(() => undefined);
+      await upd.answer({ text: '⏳ Đang cập nhật...' }).catch(() => undefined);
       return;
     }
     _isUpdating = true;
 
+    const editStatus = (htmlText: string) =>
+      upd.editMessage({ text: toMtcuteHtml(htmlText) }).catch(() => undefined);
+
     try {
-      await ctx.answerCbQuery('⏳ Đang cập nhật...').catch(() => undefined);
+      await upd.answer({ text: '⏳ Đang cập nhật...' }).catch(() => undefined);
+      await editStatus('⏳ <b>Đang cập nhật...</b>\n\ngit pull...');
 
-      await ctx.editMessageText(
-        '⏳ <b>Đang cập nhật...</b>\n\ngit pull...',
-        { parse_mode: 'HTML' },
-      ).catch(() => undefined);
-
-      // 1. git pull (--rebase --autostash handles unstaged changes regardless of pull.rebase)
       execSync('git pull --rebase --autostash origin main', { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 120_000 });
+      await editStatus('⏳ <b>Đang cập nhật...</b>\n\n✅ git pull\nnpm install...');
 
-      await ctx.editMessageText(
-        '⏳ <b>Đang cập nhật...</b>\n\n✅ git pull\nnpm install...',
-        { parse_mode: 'HTML' },
-      ).catch(() => undefined);
-
-      // 2. npm install
       execSync('npm install', { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 180_000 });
+      await editStatus('⏳ <b>Đang cập nhật...</b>\n\n✅ git pull\n✅ npm install\nnpm run build...');
 
-      await ctx.editMessageText(
-        '⏳ <b>Đang cập nhật...</b>\n\n✅ git pull\n✅ npm install\nnpm run build...',
-        { parse_mode: 'HTML' },
-      ).catch(() => undefined);
-
-      // 3. build
       execSync('npm run build', { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 120_000 });
 
-      const isRunner = !!process.env.ZALO_TG_RUNNER;
-      if (isRunner) {
-        await ctx.editMessageText(
-          '✅ <b>Cập nhật thành công!</b>\nĐang khởi động lại...',
-          { parse_mode: 'HTML' },
-        ).catch(() => undefined);
+      if (process.env.ZALO_TG_RUNNER) {
+        await editStatus('✅ <b>Cập nhật thành công!</b>\nĐang khởi động lại...');
         console.log('[Updater] Update complete — restarting via exit code 42');
         setTimeout(() => { void requestShutdown('Update installed', 42); }, 500);
       } else {
-        await ctx.editMessageText(
+        await editStatus(
           '✅ <b>Cập nhật thành công!</b>\nChạy <code>./run.sh</code> thay vì <code>npm start</code> để tự động restart.\nHoặc khởi động lại thủ công.',
-          { parse_mode: 'HTML' },
-        ).catch(() => undefined);
+        );
         console.log('[Updater] Update complete — restart manually (run.sh not detected)');
         _isUpdating = false;
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error('[Updater] Update failed:', msg);
-      await ctx.editMessageText(
-        `❌ <b>Cập nhật thất bại</b>\n<code>${escapeHtml(msg)}</code>`,
-        { parse_mode: 'HTML' },
-      ).catch(() => undefined);
+      await editStatus(`❌ <b>Cập nhật thất bại</b>\n<code>${escapeHtml(msg)}</code>`);
       _isUpdating = false;
     }
   });
+}
 
-  // ── Periodic check ──────────────────────────────────────────────────────
+export function startUpdateChecker(): void {
+  if (_checkerStarted) return;
+  _checkerStarted = true;
+
   const autoCheck = async () => {
     const commit = getNewCommit();
-    if (!commit) return;
-    if (_notifiedCommit === commit) return;
-    await sendUpdateNotification(bot.telegram, commit);
+    if (!commit || _notifiedCommit === commit) return;
+    await sendUpdateNotification(commit);
   };
 
-  setTimeout(autoCheck, 60_000);
-  setInterval(autoCheck, 10 * 60_000);
+  setTimeout(() => { void autoCheck(); }, 60_000);
+  setInterval(() => { void autoCheck(); }, 10 * 60_000);
 }
 
 /** Send update notification with inline buttons to the configured group. */
-async function sendUpdateNotification(tg: Telegram, commit: string): Promise<void> {
+async function sendUpdateNotification(commit: string): Promise<void> {
   _notifiedCommit = commit;
   const changelog = getChangelog();
+  const body = changelog
+    ? changelog.split('\n').slice(0, 10).map(l => `• ${escapeHtml(l)}`).join('\n')
+    : '';
   try {
-    await tg.sendMessage(
+    await sendHtmlText(
+      getBotClient(),
       config.telegram.groupId,
-      `🔔 <b>Có bản cập nhật mới!</b> (<code>${commit}</code>)\n\n${
-        changelog
-          ? changelog.split('\n').slice(0, 10).map(l => `• ${escapeHtml(l)}`).join('\n')
-          : ''
-      }`,
+      `🔔 <b>Có bản cập nhật mới!</b> (<code>${commit}</code>)\n\n${body}`,
       {
-        parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: '🔄 Cập nhật ngay', callback_data: 'upd:confirm' },
-              { text: '⏰ Để sau',         callback_data: 'upd:skip' },
-            ],
-          ],
-        },
+        replyMarkup: BotKeyboard.inline([[
+          BotKeyboard.callback('🔄 Cập nhật ngay', 'upd:confirm'),
+          BotKeyboard.callback('⏰ Để sau', 'upd:skip'),
+        ]]),
       },
     );
   } catch (err) {
@@ -171,9 +139,9 @@ async function sendUpdateNotification(tg: Telegram, commit: string): Promise<voi
  * Manual trigger — call from /update command.
  * Returns true if a new update was found and notified.
  */
-export async function triggerUpdateCheck(tg: Telegram): Promise<boolean> {
+export async function triggerUpdateCheck(): Promise<boolean> {
   const commit = getNewCommit();
   if (!commit) return false;
-  await sendUpdateNotification(tg, commit);
+  await sendUpdateNotification(commit);
   return true;
 }

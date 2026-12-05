@@ -1,0 +1,101 @@
+import type { Dispatcher } from '@mtcute/dispatcher';
+import { Reactions, ThreadType } from 'zca-js';
+import { config } from '../config.js';
+import {
+  markRecalled,
+  msgStore,
+  reactionEchoStore,
+  sentMsgStore,
+} from '../store.js';
+import { zaloApiWithRetry } from '../utils/zaloRetry.js';
+import type { TelegramBridgeState } from './handlerContext.js';
+
+const TG_TO_ZALO: Record<string, Reactions> = {
+  '❤️': Reactions.HEART,
+  '❤': Reactions.HEART,
+  '🔥': Reactions.HEART,
+  '🥰': Reactions.HEART,
+  '😍': Reactions.HEART,
+  '😘': Reactions.HEART,
+  '👍': Reactions.LIKE,
+  '👏': Reactions.LIKE,
+  '🎉': Reactions.LIKE,
+  '🤩': Reactions.LIKE,
+  '😆': Reactions.HAHA,
+  '😂': Reactions.HAHA,
+  '🤣': Reactions.HAHA,
+  '😁': Reactions.HAHA,
+  '😮': Reactions.WOW,
+  '😱': Reactions.WOW,
+  '😢': Reactions.CRY,
+  '😭': Reactions.CRY,
+  '💔': Reactions.CRY,
+  '😡': Reactions.ANGRY,
+  '🤬': Reactions.ANGRY,
+  '👎': Reactions.ANGRY,
+};
+
+function toEmojiList(items: ReadonlyArray<unknown>): string[] {
+  return items.filter((item): item is string => typeof item === 'string');
+}
+
+/** Register Telegram message reaction handler (sync reactions + 🙈 recall gesture) on Dispatcher. */
+export function registerReactions(dp: Dispatcher, state: TelegramBridgeState): void {
+  dp.onBotReactionUpdate(async (upd) => {
+    if (upd.chat.id !== config.telegram.groupId) return;
+    if (upd.actor.type === 'user' && upd.actor.isBot) return;
+
+    const api = state.currentApi;
+    if (!api) return;
+
+    const before = toEmojiList(upd.before);
+    const after = toEmojiList(upd.after);
+    const beforeSet = new Set(before);
+    const afterSet = new Set(after);
+
+    const added = after.filter((e) => !beforeSet.has(e));
+    const removed = before.filter((e) => !afterSet.has(e));
+
+    const quote = msgStore.getQuote(upd.messageId);
+    const sent = sentMsgStore.get(upd.messageId);
+    const targetMsgId = quote?.msgId ?? (sent?.msgIds[0] !== undefined ? String(sent.msgIds[0]) : '');
+    const targetCliMsgId = quote?.cliMsgId ?? '';
+    const targetZaloId = quote?.zaloId ?? sent?.zaloId;
+    const targetThreadType: ThreadType = quote?.threadType ?? sent?.threadType ?? ThreadType.User;
+
+    // 🙈 recall gesture on our own sent message
+    if (added.includes('🙈') && sent && targetMsgId && targetCliMsgId && targetCliMsgId !== '0') {
+      try {
+        await zaloApiWithRetry(
+          () => api.undo({ msgId: targetMsgId, cliMsgId: targetCliMsgId }, sent.zaloId, sent.threadType),
+        );
+        markRecalled(targetMsgId);
+        await upd.client.deleteMessagesById(upd.chat.id, [upd.messageId]).catch(() => undefined);
+        return;
+      } catch (err) {
+        console.error('[TG→Zalo] Failed recall via 🙈 reaction:', err);
+      }
+    }
+
+    if (!targetMsgId || !targetCliMsgId || targetCliMsgId === '0' || !targetZaloId) return;
+
+    const mappedAdds = added.map((e) => TG_TO_ZALO[e]).filter((r): r is Reactions => Boolean(r));
+    const icon = mappedAdds[0]
+      ?? (removed.length > 0 && after.length === 0 ? Reactions.NONE : undefined);
+    if (!icon) return;
+
+    reactionEchoStore.mark(targetZaloId, targetMsgId, icon);
+    try {
+      await zaloApiWithRetry(
+        () => api.addReaction(icon, {
+          data: { msgId: targetMsgId, cliMsgId: targetCliMsgId },
+          threadId: targetZaloId,
+          type: targetThreadType,
+        }),
+      );
+    } catch (err) {
+      reactionEchoStore.cancel(targetZaloId, targetMsgId, icon);
+      console.error('[TG→Zalo] addReaction failed:', err);
+    }
+  });
+}

@@ -80,14 +80,6 @@ test('downloadToTemp copies file URLs into bridge-owned storage', async () => {
   await cleanTemp(copied);
 });
 
-test('downloadToTemp explains an unshared Local Bot API file path', async () => {
-  const missing = pathToFileURL(path.join(os.tmpdir(), `missing-local-bot-${process.pid}.webm`)).toString();
-  await assert.rejects(
-    () => downloadToTemp(missing, 'sticker.webm'),
-    /Local Bot API file is not visible.*same absolute path/,
-  );
-});
-
 test('convertTgsToGif renders every Lottie frame into a transparent GIF', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'zalo-tg-tgs-'));
   const tgsPath = path.join(dir, 'sticker.tgs');
@@ -143,14 +135,4 @@ test('downloadToTempFromCandidates falls back when the preferred URL is unavaila
 
 test('cleanTemp is idempotent for missing paths', async () => {
   await cleanTemp(path.join(os.tmpdir(), `missing-${process.pid}-${Date.now()}`));
-});
-
-test('downloadToTemp handles file URLs with Docker hostname from local Bot API', async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'zalo-tg-docker-host-'));
-  const src = path.join(dir, 'test.txt');
-  await writeFile(src, 'docker-payload', 'utf8');
-  const dockerUrl = `file://telegram-bot-api${src}`;
-  const copied = await downloadToTemp(dockerUrl, 'docker-test.txt');
-  assert.equal(await readFile(copied, 'utf8'), 'docker-payload');
-  await cleanTemp(copied);
 });

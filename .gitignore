@@ -14,7 +14,8 @@ credentials.json
 data/topics.json
 data/*.json
 data/*.json.gz
-data/bot-api/
+data/*.session
+*.session
 tmp/
 
 # Logs

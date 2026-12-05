@@ -1,8 +1,14 @@
 import { getZaloApi, resetZaloApi } from './zalo/client.js';
 import { CloseReason, ThreadType } from 'zca-js';
 import { setupZaloHandler } from './zalo/handler.js';
-import { tgBot, syncTelegramCommands } from './telegram/bot.js';
+import {
+  getBotClient,
+  startBotClient,
+  stopBotClient,
+  syncBotCommands,
+} from './telegram/botClient.js';
 import { setupTelegramHandler } from './telegram/handler.js';
+import { sendHtmlText } from './telegram/mediaSender.js';
 import { initUserClient } from './telegram/userClient.js';
 import { config } from './config.js';
 import { startUpdateChecker } from './updater.js';
@@ -25,6 +31,11 @@ let _reconnectInProgress = false;
 let _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let _activeZaloApi: Awaited<ReturnType<typeof getZaloApi>> | null = null;
 let _bridgeReadyAnnounced = false;
+
+/** Best-effort notification to the bridge Telegram supergroup. */
+function notifyBridgeGroup(htmlText: string): void {
+  void sendHtmlText(getBotClient(), config.telegram.groupId, htmlText).catch(() => undefined);
+}
 
 // ── Boot Zalo (also used when /login swaps in a fresh API) ───────────────────
 
@@ -88,15 +99,11 @@ async function startZalo(
           const newApi = await getZaloApi();
           _setZaloApi?.(newApi);
           await startZalo(newApi, true);
-          tgBot.telegram.sendMessage(config.telegram.groupId, '✅ Zalo đã kết nối lại và đang đồng bộ lại tin gần đây.').catch(() => undefined);
+          notifyBridgeGroup('✅ Zalo đã kết nối lại và đang đồng bộ lại tin gần đây.');
           terminal.status('zalo', 'reconnected and syncing', 'success');
         } catch (err) {
           console.error('[Boot] Zalo reconnect failed:', err);
-          tgBot.telegram.sendMessage(
-            config.telegram.groupId,
-            '⚠️ Kết nối lại Zalo thất bại. Hãy dùng <b>/login</b> để đăng nhập lại.',
-            { parse_mode: 'HTML' },
-          ).catch(() => undefined);
+          notifyBridgeGroup('⚠️ Kết nối lại Zalo thất bại. Hãy dùng <b>/login</b> để đăng nhập lại.');
         } finally {
           _reconnectInProgress = false;
         }
@@ -109,27 +116,20 @@ async function startZalo(
     if (code === CloseReason.ManualClosure) return;
     if (code === CloseReason.DuplicateConnection) {
       console.warn(`[Boot] Zalo disconnected: duplicate connection (code=${code}, reason=${reason})`);
-      tgBot.telegram.sendMessage(
-        config.telegram.groupId,
+      notifyBridgeGroup(
         '⚠️ Zalo bị ngắt do đăng nhập trùng phiên (duplicate connection). Đóng phiên Zalo Web/PC khác rồi dùng <b>/login</b> nếu cần.',
-        { parse_mode: 'HTML' },
-      ).catch(() => undefined);
+      );
       return;
     }
     if (code === CloseReason.KickConnection) {
       console.warn(`[Boot] Zalo disconnected: kicked connection (code=${code}, reason=${reason})`);
-      tgBot.telegram.sendMessage(
-        config.telegram.groupId,
+      notifyBridgeGroup(
         '⚠️ Zalo đã ngắt phiên bridge (kick connection). Vui lòng đăng nhập lại bằng <b>/login</b>.',
-        { parse_mode: 'HTML' },
-      ).catch(() => undefined);
+      );
       return;
     }
     console.warn(`[Boot] Zalo disconnected (code=${code}, reason=${reason}), reconnecting in 5 s…`);
-    tgBot.telegram.sendMessage(
-      config.telegram.groupId,
-      '⚠️ Zalo bị ngắt kết nối, đang thử kết nối lại…',
-    ).catch(() => undefined);
+    notifyBridgeGroup('⚠️ Zalo bị ngắt kết nối, đang thử kết nối lại…');
     scheduleReconnect(5_000);
   });
 }
@@ -141,105 +141,68 @@ async function main(): Promise<void> {
   terminal.status('runtime', `${process.version} · pid ${process.pid}`, 'muted');
   terminal.status('cache', `${userCache.stats().users} users · ${store.all().length} topics restored`, 'muted');
 
-  // ── Auto update checker — must register BEFORE setupTelegramHandler ─────────
-  // bot.action() is middleware; the catch-all on('callback_query') in handler.ts
-  // doesn't call next(), so ua: callbacks must be registered first in the chain.
-  startUpdateChecker(tgBot);
-
-  // ── Wire up Telegram handler BEFORE launching the bot ─────────────────────
-  // setupTelegramHandler returns a setter to inject the Zalo API after auto-login.
+  // ── Wire up Telegram mtcute Dispatcher BEFORE connecting ──────────────────
   const setZaloApi = setupTelegramHandler(null, async (newApi) => {
     await startZalo(newApi, true);
   });
   _setZaloApi = setZaloApi;
 
-  // ── Launch mtcute User-bot (if configured in .env) ────────────────────────
-  try {
-    await initUserClient();
-  } catch (err) {
-    console.warn('[Boot] Khởi động User-bot thất bại (bỏ qua):', err);
-  }
-
-  // ── Register bot commands for Telegram menu ───────────────────────────────
-  tgBot.telegram.setMyCommands([
-    { command: 'login',          description: 'Đăng nhập Zalo qua QR code' },
-    { command: 'loginweb',       description: 'Đăng nhập Zalo QR (giống /login)' },
-    { command: 'loginapp',       description: 'Đăng nhập Zalo qua PC App API' },
-    { command: 'search',         description: 'Tìm bạn bè / nhóm Zalo để tạo topic' },
-    { command: 'group_info',     description: 'Xem thông tin & thành viên nhóm Zalo hiện tại' },
-    { command: 'group_infoall',  description: 'Xem toàn bộ thành viên nhóm Zalo hiện tại' },
-    { command: 'addfriend',      description: 'Tìm & kết bạn Zalo theo số điện thoại' },
-    { command: 'addgroup',       description: 'Tạo topic cho nhóm Zalo chưa có topic' },
-    { command: 'joingroup',      description: 'Tham gia nhóm Zalo qua link' },
-    { command: 'leavegroup',     description: 'Rời nhóm Zalo & đóng topic (dùng trong topic nhóm)' },
-    { command: 'friendrequests', description: 'Xem lời mời kết bạn & lời mời nhóm' },
-    { command: 'topic',          description: 'Quản lý topic: list / info / delete' },
-    { command: 'history',        description: 'Nạp lịch sử chat nhóm vào topic (dùng trong topic nhóm)' },
-    { command: 'autoreply',      description: 'Tự trả lời DM khi offline: on / off / status' },
-    { command: 'recall',         description: 'Thu hồi tin nhắn (reply vào tin đã gửi)' },
-    { command: 'admin',          description: 'Admin panel: trạng thái, cache, tra mapping' },
-    { command: 'status',         description: 'Xem trạng thái bridge: uptime, số topic, Zalo' },
-    { command: 'restart',        description: 'Khởi động lại bridge (chỉ admin)' },
-    { command: 'setup',          description: 'Cấu hình biến env qua wizard (chỉ admin)' },
-    { command: 'update',         description: 'Kiểm tra bản cập nhật mới' },
-  ]).catch(() => undefined);
-
-  // ── Graceful shutdown/restart shared by signals, commands and polling ──────
+  // ── Graceful shutdown/restart shared by signals, commands and connection ─
   registerShutdownHandler(async (reason, exitCode) => {
-    // Animate while listeners stop and debounced stores flush, so shutdown is
-    // both visually smooth and operationally useful rather than a fixed delay.
     const outro = terminal.shutdown(`${reason} · exit ${exitCode}`);
     if (_reconnectTimer) {
       clearTimeout(_reconnectTimer);
       _reconnectTimer = null;
     }
     try { _activeZaloApi?.listener.stop(); } catch { /* ignore */ }
-    try { await tgBot.stop(reason); } catch { /* bot may not have launched yet */ }
+    try { await stopBotClient(); } catch { /* bot may not have started yet */ }
     // Let debounced msg/user-cache persistence finish before process exit.
     await new Promise(r => setTimeout(r, 2500));
     await outro;
     process.exit(exitCode);
   });
 
-  // ── Start Telegram bot so /login can be received immediately ───────────────
-  // NOTE: tgBot.launch() runs the polling loop forever, so we must NOT await it.
-  // The second argument callback fires once getMe() + deleteWebhook() succeed.
-  void tgBot.launch({ allowedUpdates: ['message', 'callback_query', 'message_reaction', 'poll_answer', 'poll'] }, () => {
-    terminal.status('telegram', 'polling connected', 'success');
-
-    syncTelegramCommands()
-      .then(() => terminal.status('commands', 'menu synchronized', 'success'))
-      .catch((err: unknown) => console.warn('[Boot] Failed to sync Telegram commands:', err));
-
-    // ── Attempt Zalo login in background ────────────────────────────────────
-    // If credentials.json exists → connects automatically and updates currentApi.
-    // If not → notifies the user to run /login.
-    getZaloApi()
-      .then(async (api) => {
-        setZaloApi(api);   // ← inject into Telegram handler so TG→Zalo works
-        await startZalo(api);
-      })
-      .catch((err: unknown) => {
-        console.warn('[Boot] Zalo auto-login failed:', err);
-        tgBot.telegram
-          .sendMessage(
-            config.telegram.groupId,
-            '⚠️ Chưa đăng nhập Zalo. Gửi <b>/login</b> để đăng nhập.',
-            { parse_mode: 'HTML' },
-          )
-          .catch(() => undefined);
-      });
-  }).catch((err: unknown) => {
-    console.error('[Boot] Telegram polling stopped:', err);
-    // Do not leave a half-alive Zalo-only bridge. A supervisor/run.sh can
-    // restart exit code 43; a direct npm start exits visibly instead of lying.
-    void requestShutdown('Telegram polling failure', 43);
-  });
+  process.once('SIGINT',  () => { void requestShutdown('Received SIGINT', 0); });
+  process.once('SIGTERM', () => { void requestShutdown('Received SIGTERM', 0); });
 
   terminal.status('bridge', 'starting services…', 'info');
 
-  process.once('SIGINT',  () => { void requestShutdown('Received SIGINT', 0); });
-  process.once('SIGTERM', () => { void requestShutdown('Received SIGTERM', 0); });
+  // ── Start unified mtcute MTProto bot client ──────────────────────────────
+  try {
+    await startBotClient();
+    terminal.status('telegram', 'MTProto connected', 'success');
+  } catch (err) {
+    console.error('[Boot] Telegram client startup failed:', err);
+    void requestShutdown('Telegram startup failure', 43);
+    return;
+  }
+
+  // Sync slash command menu & start update checker once bot client is online
+  void syncBotCommands()
+    .then(() => terminal.status('commands', 'menu synchronized', 'success'))
+    .catch((err: unknown) => console.warn('[Boot] Failed to sync Telegram commands:', err));
+
+  startUpdateChecker();
+
+  // ── Launch mtcute User-bot (if configured in .env) ───────────────────────
+  try {
+    await initUserClient();
+  } catch (err) {
+    console.warn('[Boot] Khởi động User-bot thất bại (bỏ qua):', err);
+  }
+
+  // ── Attempt Zalo login in background ─────────────────────────────────────
+  // If credentials.json exists → connects automatically and updates currentApi.
+  // If not → notifies the user to run /login.
+  getZaloApi()
+    .then(async (api) => {
+      setZaloApi(api);
+      await startZalo(api);
+    })
+    .catch((err: unknown) => {
+      console.warn('[Boot] Zalo auto-login failed:', err);
+      notifyBridgeGroup('⚠️ Chưa đăng nhập Zalo. Gửi <b>/login</b> để đăng nhập.');
+    });
 }
 
 main().catch((err: unknown) => {

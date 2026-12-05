@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
-import { writeEnvUpdates, SETUP_STEPS } from '../src/telegram/setupWizard.js';
+
+process.env.TG_TOKEN ||= 'test-token';
+process.env.TG_GROUP_ID ||= '-1001';
+
+const { writeEnvUpdates, SETUP_STEPS } = await import('../src/telegram/setupWizard.js');
 
 function tempEnv(initial: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), 'setupwiz-'));
@@ -71,21 +75,9 @@ test('writeEnvUpdates replaces an existing value with the same key', () => {
   }
 });
 
-test('TG_LOCAL_SERVER step is only included when LOCAL_BOT_API is enabled', () => {
-  const localServerStep = SETUP_STEPS.find(step => step.key === 'TG_LOCAL_SERVER');
-  assert.ok(localServerStep, 'TG_LOCAL_SERVER step should exist');
-  const condition = localServerStep!.condition!;
-  assert.equal(condition({ LOCAL_BOT_API: '1' }, {}), true);
-  assert.equal(condition({ LOCAL_BOT_API: '0' }, {}), false);
-  assert.equal(condition({}, { LOCAL_BOT_API: '1' }), true);
-  assert.equal(condition({}, {}), false);
-});
-
 test('wizard steps cover the interactive env variables', () => {
   const keys = SETUP_STEPS.map(step => step.key);
   assert.deepEqual(keys, [
-    'LOCAL_BOT_API',
-    'TG_LOCAL_SERVER',
     'ZALO_SKIP_MUTED_GROUPS',
     'ZALO_MUTE_SILENT',
     'ZALO_DM_NATIVE_REACTION',

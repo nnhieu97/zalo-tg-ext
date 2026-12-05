@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'fs';
 import { gzipSync, gunzipSync } from 'zlib';
 import path from 'path';
+import type { FileLocation } from '@mtcute/node';
 import { config } from './config.js';
 
 /**
@@ -1194,6 +1195,7 @@ export const reactionEventDedupeStore = {
 
 export interface MediaGroupItem {
   fileId:    string;
+  media?:    FileLocation;
   fname:     string;
   fileSize?: number;
   caption?:  string;
@@ -1257,12 +1259,18 @@ interface ZaloAlbumItem {
   zaloQuote: ZaloQuoteData | undefined;
 }
 
+export interface TgSendBase {
+  threadId: number;
+  replyTo?: number;
+  silent?: boolean;
+}
+
 interface ZaloAlbumBuffer {
   timer:      ReturnType<typeof setTimeout>;
   items:      ZaloAlbumItem[];
   senderName: string;
   topicId:    number;
-  tgBase:     { message_thread_id: number; reply_parameters?: { message_id: number; allow_sending_without_reply: boolean }; disable_notification?: boolean };
+  tgBase:     TgSendBase;
   caption?:   string;
 }
 

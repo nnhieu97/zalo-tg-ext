@@ -50,7 +50,7 @@ test('groups Zalo photos even when every childnumber is zero and preserves order
   const meta = {
     senderName: 'Tester',
     topicId: 47,
-    tgBase: { message_thread_id: 47 },
+    tgBase: { threadId: 47 },
     zaloQuote: undefined,
   };
   for (const [url, id] of [['url-1', 'm1'], ['url-2', 'm2'], ['url-3', 'm3']] as const) {
@@ -67,7 +67,7 @@ test('deduplicates a repeated Zalo photo URL but retains all message ids', async
   const meta = {
     senderName: 'Tester',
     topicId: 48,
-    tgBase: { message_thread_id: 48 },
+    tgBase: { threadId: 48 },
     zaloQuote: undefined,
   };
   zaloAlbumStore.add('g:u:dup', 'same-url', ['m1'], undefined, meta, buf => { result = buf; }, 0);
@@ -83,7 +83,7 @@ test('keeps fallback CDN URLs when duplicate Zalo photo events are merged', asyn
   const meta = {
     senderName: 'Tester',
     topicId: 481,
-    tgBase: { message_thread_id: 481 },
+    tgBase: { threadId: 481 },
     zaloQuote: undefined,
   };
   zaloAlbumStore.add('g:u:fallback', 'hd-url', ['m1'], undefined, meta, buf => { result = buf; }, 0, ['normal-url']);
@@ -98,7 +98,7 @@ test('deduplicates renewed HD URLs when two Zalo events share a normal CDN URL',
   const meta = {
     senderName: 'Tester',
     topicId: 482,
-    tgBase: { message_thread_id: 482 },
+    tgBase: { threadId: 482 },
     zaloQuote: undefined,
   };
   zaloAlbumStore.add('g:u:renewed', 'hd-old', ['m1'], undefined, meta, buf => { result = buf; }, 0, ['normal']);

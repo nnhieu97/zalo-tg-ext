@@ -1,14 +1,20 @@
 /**
  * Interactive /setup wizard — configure bridge env vars straight from Telegram.
  *
- * Bool flags are answered with inline buttons; free-form values (URLs, thread
- * lists) are typed as a normal message in the bridge group. Changes are written
- * back to .env and take effect after /restart.
+ * Bool flags are answered with inline buttons; free-form values (thread lists)
+ * are typed as a normal message in the bridge group. Changes are written back
+ * to .env and take effect after /restart.
  */
 
-import { readFileSync, writeFileSync, existsSync } from 'fs';
-import path from 'path';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { BotKeyboard, type ReplyMarkup } from '@mtcute/node';
+import { filters, type Dispatcher } from '@mtcute/dispatcher';
+
+import { config } from '../config.js';
 import { PROJECT_ROOT } from '../utils/paths.js';
+import { getBotClient, isTelegramGroupAdmin } from './botClient.js';
+import { sendHtmlText } from './mediaSender.js';
 
 export interface SetupStep {
   key: string;
@@ -37,22 +43,6 @@ function currentBool(key: string, fallback: string): (env: NodeJS.ProcessEnv) =>
 }
 
 export const SETUP_STEPS: SetupStep[] = [
-  {
-    key: 'LOCAL_BOT_API',
-    title: 'LOCAL_BOT_API',
-    description: 'Dùng Telegram Local Bot API để gửi file lớn (tối đa 2 GB thay vì 20 MB)?',
-    kind: 'bool',
-    current: currentBool('LOCAL_BOT_API', '0'),
-  },
-  {
-    key: 'TG_LOCAL_SERVER',
-    title: 'TG_LOCAL_SERVER',
-    description: 'URL của server Local Bot API (ví dụ http://127.0.0.1:8081 hoặc https://...).',
-    kind: 'text',
-    current: (env) => env.TG_LOCAL_SERVER?.trim() || '(trống)',
-    condition: (answers, env) =>
-      ((answers.LOCAL_BOT_API ?? env.LOCAL_BOT_API?.trim()) || '0') === '1',
-  },
   {
     key: 'ZALO_SKIP_MUTED_GROUPS',
     title: 'ZALO_SKIP_MUTED_GROUPS',
@@ -129,48 +119,41 @@ function stepText(session: SetupSession, step: SetupStep): string {
   ].join('\n');
 }
 
-function boolKeyboard(session: SetupSession) {
-  const extra: Array<{ text: string; callback_data: string }> = [
-    { text: '⏭ Bỏ qua', callback_data: 'setup:skip' },
-    { text: '❌ Huỷ', callback_data: 'setup:cancel' },
+function stepKeyboard(session: SetupSession): ReplyMarkup {
+  const extra = [
+    BotKeyboard.callback('⏭ Bỏ qua', 'setup:skip'),
+    BotKeyboard.callback('❌ Huỷ', 'setup:cancel'),
   ];
   if (session.awaitingText) {
-    return { inline_keyboard: [extra] };
+    return BotKeyboard.inline([extra]);
   }
-  return {
-    inline_keyboard: [[
-      { text: '✅ Có', callback_data: 'setup:bool:1' },
-      { text: '❌ Không', callback_data: 'setup:bool:0' },
-      ...extra,
-    ]],
-  };
+  return BotKeyboard.inline([[
+    BotKeyboard.callback('✅ Có', 'setup:bool:1'),
+    BotKeyboard.callback('❌ Không', 'setup:bool:0'),
+    ...extra,
+  ]]);
 }
 
-async function renderStep(
-  session: SetupSession,
-  send: (text: string, opts: object) => Promise<unknown>,
+async function sendWizardMessage(
+  threadId: number | undefined,
+  htmlText: string,
+  replyMarkup?: ReplyMarkup,
 ): Promise<void> {
+  await sendHtmlText(getBotClient(), config.telegram.groupId, htmlText, {
+    threadId,
+    replyMarkup,
+  });
+}
+
+async function renderStep(session: SetupSession): Promise<void> {
   const step = session.steps[session.idx]!;
-  if (step.kind === 'bool') {
-    await send(stepText(session, step), {
-      parse_mode: 'HTML',
-      reply_markup: boolKeyboard(session),
-    });
-    return;
-  }
-  await send(
-    stepText(session, step) + '\n\n✍️ Gửi giá trị vào khung chat bên dưới (tin nhắn này sẽ không được chuyển sang Zalo).',
-    {
-      parse_mode: 'HTML',
-      reply_markup: boolKeyboard(session),
-    },
-  );
+  const body = step.kind === 'bool'
+    ? stepText(session, step)
+    : stepText(session, step) + '\n\n✍️ Gửi giá trị vào khung chat bên dưới (tin nhắn này sẽ không được chuyển sang Zalo).';
+  await sendWizardMessage(session.threadId, body, stepKeyboard(session));
 }
 
-function advance(
-  session: SetupSession,
-  send: (text: string, opts: object) => Promise<unknown>,
-): Promise<void> {
+async function advance(session: SetupSession): Promise<void> {
   session.idx++;
   while (session.idx < session.steps.length) {
     const step = session.steps[session.idx]!;
@@ -179,31 +162,25 @@ function advance(
   }
   if (session.idx >= session.steps.length) {
     _sessions.delete(session.userId);
-    return finish(session, send);
+    await finish(session);
+    return;
   }
   session.awaitingText = session.steps[session.idx]!.kind === 'text';
-  return renderStep(session, send);
+  await renderStep(session);
 }
 
-async function finish(
-  session: SetupSession,
-  send: (text: string, opts: object) => Promise<unknown>,
-): Promise<void> {
+async function finish(session: SetupSession): Promise<void> {
   const updated = writeEnvUpdates(session.answers);
   const summary = updated.length > 0
     ? 'Các biến đã cập nhật:\n' + updated.map(k => `• <code>${k} = ${session.answers[k]}</code>`).join('\n')
     : 'Không có biến nào thay đổi.';
-  await send(
+  await sendWizardMessage(
+    session.threadId,
     `✅ <b>Đã lưu cấu hình mới!</b>\n\n${summary}\n\n⚠️ Cần khởi động lại để áp dụng — gửi <b>/restart</b>.\nDùng Docker? Nhớ cập nhật thêm biến tương ứng trong docker-compose nếu cần.`,
-    { parse_mode: 'HTML' },
   );
 }
 
-export function startSetupWizard(
-  userId: number,
-  threadId: number | undefined,
-  send: (text: string, opts: object) => Promise<unknown>,
-): SetupSession {
+export function startSetupWizard(userId: number, threadId?: number): SetupSession {
   const session: SetupSession = {
     userId,
     threadId,
@@ -214,65 +191,56 @@ export function startSetupWizard(
     expiresAt: Date.now() + SESSION_TTL_MS,
   };
   _sessions.set(userId, session);
-  void renderStep(session, send);
+  void renderStep(session).catch(err => console.warn('[SetupWizard] Failed to render step:', err));
   return session;
 }
 
-export async function handleSetupCallback(
-  ctx: {
-    from: { id: number };
-    answerCbQuery: (text?: string, opts?: object) => Promise<unknown>;
-  },
-  data: string,
-  adminCheck: (userId: number) => Promise<boolean>,
-  send: (text: string, opts?: object) => Promise<unknown>,
-): Promise<boolean> {
-  const session = getSession(ctx.from.id);
-  if (!session) return false;
+export function registerSetupWizardCallbacks(dp: Dispatcher): void {
+  dp.onCallbackQuery(filters.startsWith('setup:'), async (upd) => {
+    const session = getSession(upd.user.id);
+    if (!session) return;
 
-  void (async () => {
+    const data = upd.dataStr ?? '';
     if (data === 'setup:cancel') {
       _sessions.delete(session.userId);
-      await ctx.answerCbQuery('Đã huỷ.');
-      await send('❌ Đã huỷ cấu hình.');
+      await upd.answer({ text: 'Đã huỷ.' }).catch(() => undefined);
+      await sendWizardMessage(session.threadId, '❌ Đã huỷ cấu hình.').catch(() => undefined);
       return;
     }
-    if (!(await adminCheck(ctx.from.id))) {
-      await ctx.answerCbQuery('⛔ Chỉ admin mới có thể cấu hình.', { show_alert: true });
+
+    if (upd.chat.id !== config.telegram.groupId || !(await isTelegramGroupAdmin(upd.user.id, upd.client))) {
+      await upd.answer({ text: '⛔ Chỉ admin mới có thể cấu hình.', alert: true }).catch(() => undefined);
       return;
     }
+
     if (data === 'setup:skip') {
       session.awaitingText = false;
-      await ctx.answerCbQuery('Bỏ qua');
-      await advance(session, send);
+      await upd.answer({ text: 'Bỏ qua' }).catch(() => undefined);
+      await advance(session);
       return;
     }
+
     const boolMatch = data.match(/^setup:bool:([01])$/);
     if (boolMatch) {
       const step = session.steps[session.idx]!;
       session.answers[step.key] = boolMatch[1]!;
       session.awaitingText = false;
-      await ctx.answerCbQuery('Đã chọn');
-      await advance(session, send);
+      await upd.answer({ text: 'Đã chọn' }).catch(() => undefined);
+      await advance(session);
       return;
     }
-    await ctx.answerCbQuery();
-  })();
 
-  return true;
+    await upd.answer({}).catch(() => undefined);
+  });
 }
 
 /** Consume a free-form text answer for the wizard. Returns true if consumed. */
-export function consumeSetupTextAndAdvance(
-  userId: number,
-  text: string,
-  send: (text: string, opts?: object) => Promise<unknown>,
-): boolean {
+export function consumeSetupTextAndAdvance(userId: number, text: string): boolean {
   const session = getSession(userId);
   if (!session || !session.awaitingText) return false;
   session.answers[session.steps[session.idx]!.key] = text.trim();
   session.awaitingText = false;
-  void advance(session, send);
+  void advance(session).catch(err => console.warn('[SetupWizard] Failed to advance step:', err));
   return true;
 }
 
