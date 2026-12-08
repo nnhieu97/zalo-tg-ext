@@ -209,6 +209,11 @@ export function telegramMediaBatches<T>(items: T[], maxBatchSize = 10): T[][] {
   return batches;
 }
 
+export const TELEGRAM_STICKER_MAX_SIDE = 512;
+export const TELEGRAM_STATIC_STICKER_MAX_BYTES = 512 * 1024;
+export const TELEGRAM_VIDEO_STICKER_MAX_BYTES = 256 * 1024;
+export const TELEGRAM_VIDEO_STICKER_MAX_DURATION_SEC = 2.95;
+
 export interface SpriteSheetLayout {
   frames: number;
   frameWidth: number;
@@ -247,6 +252,397 @@ export function getSpriteSheetLayout(
   return { frames: 1, frameWidth: width, frameHeight: height, direction: 'horizontal' };
 }
 
+/**
+ * Scale dimensions so the longest side equals `maxSide` (512 px for Telegram
+ * stickers) while keeping both sides even integers >= 2 for YUV 4:2:0 encoders.
+ */
+export function computeScaledEvenDimensions(
+  width: number,
+  height: number,
+  maxSide = TELEGRAM_STICKER_MAX_SIDE,
+): { width: number; height: number } {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) {
+    throw new Error('Image dimensions must be positive');
+  }
+  const even = (val: number) => Math.max(2, Math.min(maxSide, Math.round(val / 2) * 2));
+  if (width >= height) {
+    return {
+      width: even(maxSide),
+      height: even((maxSide * height) / width),
+    };
+  }
+  return {
+    width: even((maxSide * width) / height),
+    height: even(maxSide),
+  };
+}
+
+/**
+ * Compute ffmpeg input/output timing for a Zalo animated sticker sprite sheet
+ * so total playback fits within Telegram's 3-second video sticker limit and `maxFps`.
+ */
+export function computeVideoStickerTiming(
+  frames: number,
+  frameDurationMs: number,
+  maxFps = 30,
+  maxDurationSec = TELEGRAM_VIDEO_STICKER_MAX_DURATION_SEC,
+): { effectiveDurationSec: number; inputFrameRate: number; outputFps: number } {
+  if (!Number.isInteger(frames) || frames < 2) {
+    throw new Error('Animated sticker must have at least 2 frames');
+  }
+  const clampedFrameMs = Number.isFinite(frameDurationMs)
+    ? Math.min(1_000, Math.max(20, frameDurationMs))
+    : 100;
+  const naturalDurationSec = (frames * clampedFrameMs) / 1_000;
+  const effectiveDurationSec = Math.min(maxDurationSec, Math.max(0.1, naturalDurationSec));
+  const inputFrameRate = frames / effectiveDurationSec;
+  const outputFps = Math.min(maxFps, Math.max(1, inputFrameRate));
+  return { effectiveDurationSec, inputFrameRate, outputFps };
+}
+
+/** Detect APNG (`acTL` chunk) or animated WebP (`ANIM` chunk / VP8X anim flag). */
+export function isAnimatedImageBuffer(buf: Uint8Array): boolean {
+  if (buf.length < 24) return false;
+
+  // PNG signature: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    let offset = 8;
+    while (offset + 8 <= buf.length) {
+      const length = ((buf[offset]! << 24) | (buf[offset + 1]! << 16) | (buf[offset + 2]! << 8) | buf[offset + 3]!) >>> 0;
+      const type = String.fromCharCode(buf[offset + 4]!, buf[offset + 5]!, buf[offset + 6]!, buf[offset + 7]!);
+      if (type === 'acTL') return true;
+      if (type === 'IDAT' || type === 'IEND') return false;
+      const next = offset + 12 + length;
+      if (next <= offset || next > buf.length) break;
+      offset = next;
+    }
+    return false;
+  }
+
+  // RIFF....WEBP container
+  if (
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
+    && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
+  ) {
+    let offset = 12;
+    while (offset + 8 <= buf.length) {
+      const chunkId = String.fromCharCode(buf[offset]!, buf[offset + 1]!, buf[offset + 2]!, buf[offset + 3]!);
+      const chunkSize = (buf[offset + 4]! | (buf[offset + 5]! << 8) | (buf[offset + 6]! << 16) | (buf[offset + 7]! << 24)) >>> 0;
+      if (chunkId === 'ANIM') return true;
+      if (chunkId === 'VP8X' && offset + 9 <= buf.length && (buf[offset + 8]! & 0x02) !== 0) {
+        return true;
+      }
+      const paddedSize = chunkSize + (chunkSize & 1);
+      const next = offset + 8 + paddedSize;
+      if (next <= offset || next > buf.length) break;
+      offset = next;
+    }
+  }
+
+  return false;
+}
+
+/** Return true if the file on disk is an APNG or animated WebP. */
+export async function isAnimatedImageFile(filePath: string): Promise<boolean> {
+  try {
+    const data = await readFile(filePath);
+    return isAnimatedImageBuffer(data);
+  } catch {
+    return false;
+  }
+}
+
+function buildSpriteCropFilter(layout: SpriteSheetLayout): string {
+  const position = layout.direction === 'horizontal'
+    ? `x='mod(n\\,${layout.frames})*${layout.frameWidth}':y=0`
+    : `x=0:y='mod(n\\,${layout.frames})*${layout.frameHeight}'`;
+  return `crop=${layout.frameWidth}:${layout.frameHeight}:${position}`;
+}
+
+async function runFfmpeg(args: string[], label: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const ff = spawn('ffmpeg', args);
+    let stderr = '';
+    ff.stderr?.on('data', chunk => { stderr += String(chunk).slice(-2_000); });
+    ff.on('close', code => code === 0
+      ? resolve()
+      : reject(new Error(`${label} exit ${code}: ${stderr.trim().slice(-500)}`)));
+    ff.on('error', reject);
+  });
+}
+
+/**
+ * Convert any static sticker image (PNG/JPEG/WebP) — or crop frame 0 from a
+ * sprite sheet — into a 512 px Telegram-compliant transparent WebP sticker.
+ */
+export async function convertImageToStickerWebp(
+  inputPath: string,
+  spriteLayout?: SpriteSheetLayout,
+): Promise<{ path: string; width: number; height: number; sizeBytes: number; elapsedMs: number }> {
+  const startedAt = Date.now();
+  mkdirSync(TMP_DIR, { recursive: true });
+  const { createCanvas, loadImage } = await import('@napi-rs/canvas');
+  const image = await loadImage(inputPath);
+  if (!image.width || !image.height) throw new Error('Cannot read static sticker dimensions');
+
+  const srcW = spriteLayout ? spriteLayout.frameWidth : image.width;
+  const srcH = spriteLayout ? spriteLayout.frameHeight : image.height;
+  const maxSide = TELEGRAM_STICKER_MAX_SIDE;
+  const width = srcW >= srcH ? maxSide : Math.max(1, Math.round((maxSide * srcW) / srcH));
+  const height = srcH > srcW ? maxSide : Math.max(1, Math.round((maxSide * srcH) / srcW));
+
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, width, height);
+  ctx.drawImage(image, 0, 0, srcW, srcH, 0, 0, width, height);
+
+  let encoded = await canvas.encode('webp', 90);
+  if (encoded.length > TELEGRAM_STATIC_STICKER_MAX_BYTES) {
+    encoded = await canvas.encode('webp', 75);
+  }
+  if (encoded.length > TELEGRAM_STATIC_STICKER_MAX_BYTES) {
+    encoded = await canvas.encode('webp', 60);
+  }
+
+  const outputPath = uniqueTempName('zalo_sticker', '.webp');
+  await writeFile(outputPath, encoded);
+  return {
+    path: outputPath,
+    width,
+    height,
+    sizeBytes: encoded.length,
+    elapsedMs: Date.now() - startedAt,
+  };
+}
+
+export type WebmStickerResult =
+  | {
+      ok: true;
+      path: string;
+      width: number;
+      height: number;
+      duration: number;
+      sizeBytes: number;
+      retried: boolean;
+      elapsedMs: number;
+    }
+  | {
+      ok: false;
+      exceededLimit: true;
+      sizeBytes: number;
+      retried: boolean;
+      elapsedMs: number;
+    };
+
+async function encodeWebmStickerWithRetry(
+  buildArgs: (opts: { maxFps: number; crf: number; outputPath: string }) => {
+    args: string[];
+    width: number;
+    height: number;
+    duration: number;
+  },
+): Promise<WebmStickerResult> {
+  const startedAt = Date.now();
+  mkdirSync(TMP_DIR, { recursive: true });
+
+  const attempts = [
+    { maxFps: 30, crf: 30, retried: false },
+    { maxFps: 20, crf: 42, retried: true },
+  ] as const;
+
+  let lastSizeBytes = 0;
+  for (const attempt of attempts) {
+    const outputPath = uniqueTempName('zalo_sticker', '.webm');
+    const { args, width, height, duration } = buildArgs({
+      maxFps: attempt.maxFps,
+      crf: attempt.crf,
+      outputPath,
+    });
+    try {
+      await runFfmpeg(args, 'ffmpeg webm sticker');
+      lastSizeBytes = await getFileSize(outputPath);
+      if (lastSizeBytes > 0 && lastSizeBytes <= TELEGRAM_VIDEO_STICKER_MAX_BYTES) {
+        return {
+          ok: true,
+          path: outputPath,
+          width,
+          height,
+          duration,
+          sizeBytes: lastSizeBytes,
+          retried: attempt.retried,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+      await unlink(outputPath).catch(() => undefined);
+    } catch (err) {
+      await unlink(outputPath).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  return {
+    ok: false,
+    exceededLimit: true,
+    sizeBytes: lastSizeBytes,
+    retried: true,
+    elapsedMs: Date.now() - startedAt,
+  };
+}
+
+/**
+ * Convert a Zalo sticker sprite sheet into a Telegram Video Sticker (.webm VP9 + alpha).
+ * Attempt 1 uses up to 30 fps at CRF 30 (512 px). If > 256 KB, retries once
+ * keeping 512 px with FPS capped at 20 and higher CRF (42).
+ */
+export async function convertSpriteSheetToWebmSticker(
+  inputPath: string,
+  declaredFrames: number,
+  frameDurationMs: number,
+): Promise<WebmStickerResult> {
+  const dimensions = await imageSizeFromFile(inputPath);
+  if (!dimensions.width || !dimensions.height) throw new Error('Cannot read sticker sprite dimensions');
+  const layout = getSpriteSheetLayout(dimensions.width, dimensions.height, declaredFrames);
+  if (layout.frames < 2) throw new Error('Sticker sprite does not contain multiple frames');
+
+  const scaled = computeScaledEvenDimensions(layout.frameWidth, layout.frameHeight, TELEGRAM_STICKER_MAX_SIDE);
+  const crop = buildSpriteCropFilter(layout);
+
+  return encodeWebmStickerWithRetry(({ maxFps, crf, outputPath }) => {
+    const timing = computeVideoStickerTiming(layout.frames, frameDurationMs, maxFps);
+    const vf = `${crop},fps=${timing.outputFps.toFixed(4)},scale=${scaled.width}:${scaled.height}:flags=lanczos,format=yuva420p`;
+    return {
+      width: scaled.width,
+      height: scaled.height,
+      duration: Math.max(1, Math.round(timing.effectiveDurationSec)),
+      args: [
+        '-y',
+        '-loop', '1',
+        '-framerate', timing.inputFrameRate.toFixed(6),
+        '-i', inputPath,
+        '-vf', vf,
+        '-t', timing.effectiveDurationSec.toFixed(3),
+        '-an',
+        '-c:v', 'libvpx-vp9',
+        '-b:v', '0',
+        '-crf', String(crf),
+        '-deadline', 'good',
+        '-cpu-used', '4',
+        '-auto-alt-ref', '0',
+        '-f', 'webm',
+        outputPath,
+      ],
+    };
+  });
+}
+
+/** Convert an APNG or animated WebP sticker into a Telegram Video Sticker (.webm VP9 + alpha). */
+export async function convertAnimatedImageToWebmSticker(
+  inputPath: string,
+): Promise<WebmStickerResult> {
+  const dimensions = await imageSizeFromFile(inputPath);
+  if (!dimensions.width || !dimensions.height) throw new Error('Cannot read animated sticker dimensions');
+  const scaled = computeScaledEvenDimensions(dimensions.width, dimensions.height, TELEGRAM_STICKER_MAX_SIDE);
+
+  return encodeWebmStickerWithRetry(({ maxFps, crf, outputPath }) => ({
+    width: scaled.width,
+    height: scaled.height,
+    duration: 3,
+    args: [
+      '-y',
+      '-i', inputPath,
+      '-vf', `fps=${maxFps},scale=${scaled.width}:${scaled.height}:flags=lanczos,format=yuva420p`,
+      '-t', TELEGRAM_VIDEO_STICKER_MAX_DURATION_SEC.toFixed(3),
+      '-an',
+      '-c:v', 'libvpx-vp9',
+      '-b:v', '0',
+      '-crf', String(crf),
+      '-deadline', 'good',
+      '-cpu-used', '4',
+      '-auto-alt-ref', '0',
+      '-f', 'webm',
+      outputPath,
+    ],
+  }));
+}
+
+/** Convert a Zalo sticker sprite sheet into a Telegram-compatible faststart MP4 animation. */
+export async function convertSpriteSheetToMp4(
+  inputPath: string,
+  declaredFrames: number,
+  frameDurationMs: number,
+): Promise<{ path: string; width: number; height: number; duration: number; elapsedMs: number }> {
+  const startedAt = Date.now();
+  mkdirSync(TMP_DIR, { recursive: true });
+  const dimensions = await imageSizeFromFile(inputPath);
+  if (!dimensions.width || !dimensions.height) throw new Error('Cannot read sticker sprite dimensions');
+  const layout = getSpriteSheetLayout(dimensions.width, dimensions.height, declaredFrames);
+  if (layout.frames < 2) throw new Error('Sticker sprite does not contain multiple frames');
+
+  const scaled = computeScaledEvenDimensions(layout.frameWidth, layout.frameHeight, TELEGRAM_STICKER_MAX_SIDE);
+  const timing = computeVideoStickerTiming(layout.frames, frameDurationMs, 30, 10);
+  const vf = `${buildSpriteCropFilter(layout)},fps=${timing.outputFps.toFixed(4)},scale=${scaled.width}:${scaled.height}:flags=lanczos,format=yuv420p`;
+  const outputPath = uniqueTempName('zalo_sticker', '.mp4');
+
+  await runFfmpeg([
+    '-y',
+    '-loop', '1',
+    '-framerate', timing.inputFrameRate.toFixed(6),
+    '-i', inputPath,
+    '-vf', vf,
+    '-t', timing.effectiveDurationSec.toFixed(3),
+    '-an',
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '23',
+    '-movflags', '+faststart',
+    outputPath,
+  ], 'ffmpeg mp4 sticker');
+
+  return {
+    path: outputPath,
+    width: scaled.width,
+    height: scaled.height,
+    duration: Math.max(1, Math.round(timing.effectiveDurationSec)),
+    elapsedMs: Date.now() - startedAt,
+  };
+}
+
+/** Convert an APNG or animated WebP sticker into a Telegram-compatible faststart MP4 animation. */
+export async function convertAnimatedImageToMp4(
+  inputPath: string,
+): Promise<{ path: string; width: number; height: number; duration: number; elapsedMs: number }> {
+  const startedAt = Date.now();
+  mkdirSync(TMP_DIR, { recursive: true });
+  const dimensions = await imageSizeFromFile(inputPath);
+  if (!dimensions.width || !dimensions.height) throw new Error('Cannot read animated sticker dimensions');
+  const scaled = computeScaledEvenDimensions(dimensions.width, dimensions.height, TELEGRAM_STICKER_MAX_SIDE);
+  const outputPath = uniqueTempName('zalo_sticker', '.mp4');
+
+  await runFfmpeg([
+    '-y',
+    '-i', inputPath,
+    '-vf', `fps=25,scale=${scaled.width}:${scaled.height}:flags=lanczos,format=yuv420p`,
+    '-t', '10',
+    '-an',
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '23',
+    '-movflags', '+faststart',
+    outputPath,
+  ], 'ffmpeg mp4 animated sticker');
+
+  return {
+    path: outputPath,
+    width: scaled.width,
+    height: scaled.height,
+    duration: 3,
+    elapsedMs: Date.now() - startedAt,
+  };
+}
+
 /** Convert a Zalo PNG/WebP sprite strip into a Telegram-compatible GIF. */
 export async function convertSpriteSheetToGif(
   inputPath: string,
@@ -263,30 +659,19 @@ export async function convertSpriteSheetToGif(
     ? Math.min(1_000, Math.max(20, frameDurationMs))
     : 100;
   const frameRate = (1_000 / duration).toFixed(6);
-  const position = layout.direction === 'horizontal'
-    ? `x='mod(n\\,${layout.frames})*${layout.frameWidth}':y=0`
-    : `x=0:y='mod(n\\,${layout.frames})*${layout.frameHeight}'`;
-  const crop = `crop=${layout.frameWidth}:${layout.frameHeight}:${position},format=rgba`;
+  const crop = `${buildSpriteCropFilter(layout)},format=rgba`;
   const outputPath = uniqueTempName('zalo_sticker', '.gif');
 
-  await new Promise<void>((resolve, reject) => {
-    const ff = spawn('ffmpeg', [
-      '-y',
-      '-loop', '1',
-      '-framerate', frameRate,
-      '-i', inputPath,
-      '-vf', crop,
-      '-frames:v', String(layout.frames),
-      '-loop', '0',
-      outputPath,
-    ]);
-    let stderr = '';
-    ff.stderr?.on('data', chunk => { stderr += String(chunk).slice(-2_000); });
-    ff.on('close', code => code === 0
-      ? resolve()
-      : reject(new Error(`ffmpeg sprite conversion exit ${code}: ${stderr.trim().slice(-500)}`)));
-    ff.on('error', reject);
-  });
+  await runFfmpeg([
+    '-y',
+    '-loop', '1',
+    '-framerate', frameRate,
+    '-i', inputPath,
+    '-vf', crop,
+    '-frames:v', String(layout.frames),
+    '-loop', '0',
+    outputPath,
+  ], 'ffmpeg sprite conversion');
   return outputPath;
 }
 

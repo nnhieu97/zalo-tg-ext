@@ -6,6 +6,7 @@ import {
   type ReplyMarkup,
   type TelegramClient,
   type UploadedFile,
+  type tl,
 } from '@mtcute/node';
 import { mkdirSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
@@ -56,8 +57,11 @@ export interface TgSendOptions {
   silent?: boolean;
   caption?: string;
   fileName?: string;
+  fileMime?: string;
   title?: string;
   address?: string;
+  width?: number;
+  height?: number;
   duration?: number;
   waveform?: number[];
   disableWebPreview?: boolean;
@@ -77,6 +81,7 @@ export async function uploadLocalFile(
   localPathOrBuffer: string | Buffer,
   fileName?: string,
   requirePhotoMeta = false,
+  fileMime?: string,
 ): Promise<UploadedFile> {
   if (Buffer.isBuffer(localPathOrBuffer)) {
     const size = localPathOrBuffer.length;
@@ -84,6 +89,7 @@ export async function uploadLocalFile(
     return client.uploadFile({
       file: localPathOrBuffer,
       fileName,
+      fileMime,
       fileSize: size,
       partSize,
       requestsPerConnection: 4,
@@ -107,6 +113,7 @@ export async function uploadLocalFile(
   return client.uploadFile({
     file: cleanPath,
     fileName,
+    fileMime,
     partSize,
     requestsPerConnection: 4,
     requireFileSize: requirePhotoMeta,
@@ -286,13 +293,25 @@ export async function sendAnimationFile(
   opts: TgSendOptions = {},
 ): Promise<Message> {
   const fileName = opts.fileName ?? path.basename(localPath);
-  const uploaded = await uploadLocalFile(client, localPath, fileName);
+  const uploaded = await uploadLocalFile(client, localPath, fileName, false, opts.fileMime);
+  return sendUploadedAnimationFile(client, chatId, uploaded, { ...opts, fileName });
+}
+
+export async function sendUploadedAnimationFile(
+  client: TelegramClient,
+  chatId: number,
+  uploaded: UploadedFile,
+  opts: TgSendOptions = {},
+): Promise<Message> {
   const wrap = opts.wrapSend ?? directSend;
   return wrap(() =>
     client.sendMedia(
       chatId,
       InputMedia.animation(uploaded, {
-        fileName,
+        fileName: opts.fileName,
+        width: opts.width,
+        height: opts.height,
+        duration: opts.duration,
         caption: opts.caption ? toMtcuteHtml(opts.caption) : undefined,
       }),
       buildSendParams(opts),
@@ -321,23 +340,94 @@ export async function sendDocumentFile(
   );
 }
 
+export type StickerMediaKind = 'webp' | 'webm';
+
+export function buildStickerInputMedia(
+  uploaded: UploadedFile,
+  opts: {
+    fileName: string;
+    kind: StickerMediaKind;
+    width?: number;
+    height?: number;
+    duration?: number;
+  },
+): tl.TypeInputMedia {
+  const attributes: tl.TypeDocumentAttribute[] = [
+    { _: 'documentAttributeFilename', fileName: opts.fileName },
+    { _: 'documentAttributeSticker', stickerset: { _: 'inputStickerSetEmpty' }, alt: '' },
+  ];
+
+  if (opts.kind === 'webm') {
+    attributes.push({
+      _: 'documentAttributeVideo',
+      w: opts.width ?? 512,
+      h: opts.height ?? 512,
+      duration: opts.duration ?? 1,
+      supportsStreaming: true,
+    });
+  } else if (opts.width && opts.height) {
+    attributes.push({
+      _: 'documentAttributeImageSize',
+      w: opts.width,
+      h: opts.height,
+    });
+  }
+
+  return {
+    _: 'inputMediaUploadedDocument',
+    file: uploaded.inputFile,
+    mimeType: opts.kind === 'webm' ? 'video/webm' : 'image/webp',
+    attributes,
+  };
+}
+
+export async function uploadStickerFile(
+  client: TelegramClient,
+  localPath: string,
+  opts: { fileName?: string; kind?: StickerMediaKind } = {},
+): Promise<{ uploaded: UploadedFile; fileName: string; kind: StickerMediaKind }> {
+  const kind: StickerMediaKind = opts.kind
+    ?? (path.extname(opts.fileName ?? localPath).toLowerCase() === '.webm' ? 'webm' : 'webp');
+  const defaultExt = kind === 'webm' ? '.webm' : '.webp';
+  const fileName = opts.fileName ?? `sticker_${Date.now()}${defaultExt}`;
+  const fileMime = kind === 'webm' ? 'video/webm' : 'image/webp';
+  const uploaded = await uploadLocalFile(client, localPath, fileName, false, fileMime);
+  return { uploaded, fileName, kind };
+}
+
+export async function sendUploadedStickerFile(
+  client: TelegramClient,
+  chatId: number,
+  uploaded: UploadedFile,
+  opts: TgSendOptions & { kind?: StickerMediaKind } = {},
+): Promise<Message> {
+  const kind: StickerMediaKind = opts.kind
+    ?? (opts.fileMime === 'video/webm' || path.extname(opts.fileName ?? '').toLowerCase() === '.webm'
+      ? 'webm'
+      : 'webp');
+  const fileName = opts.fileName ?? `sticker_${Date.now()}${kind === 'webm' ? '.webm' : '.webp'}`;
+  const inputMedia = buildStickerInputMedia(uploaded, {
+    fileName,
+    kind,
+    width: opts.width,
+    height: opts.height,
+    duration: opts.duration,
+  });
+  const wrap = opts.wrapSend ?? directSend;
+  return wrap(() => client.sendMedia(chatId, inputMedia, buildSendParams(opts)));
+}
+
 export async function sendStickerFile(
   client: TelegramClient,
   chatId: number,
   localPath: string,
   opts: TgSendOptions = {},
 ): Promise<Message> {
-  const base = path.basename(localPath);
-  const fileName = opts.fileName ?? (path.extname(base) ? base : `${base}.webp`);
-  const uploaded = await uploadLocalFile(client, localPath, fileName);
-  const wrap = opts.wrapSend ?? directSend;
-  return wrap(() =>
-    client.sendMedia(
-      chatId,
-      InputMedia.sticker(uploaded, { isAnimated: false }),
-      buildSendParams(opts),
-    ),
-  );
+  const { uploaded, fileName, kind } = await uploadStickerFile(client, localPath, {
+    fileName: opts.fileName,
+    kind: opts.fileMime === 'video/webm' ? 'webm' : undefined,
+  });
+  return sendUploadedStickerFile(client, chatId, uploaded, { ...opts, fileName, kind });
 }
 
 export async function sendLocationMedia(

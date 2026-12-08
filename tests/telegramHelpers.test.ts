@@ -34,3 +34,43 @@ test('MTCUTE_FULL_NETWORK_OPTIONS provides full socket counts for normal and pre
   assert.equal(fn('download', 2, true), 8);
   assert.equal(fn('downloadSmall', 2, false), 2);
 });
+
+test('buildStickerInputMedia builds native WebP and WebM sticker TL payloads', async () => {
+  const { buildStickerInputMedia } = await import('../src/telegram/mediaSender.js');
+  const fakeUploaded = {
+    inputFile: { _: 'inputFile', id: 1 as never, parts: 1, name: 'x', md5Checksum: '' },
+    size: 1024,
+    mime: 'application/octet-stream',
+  } as never;
+
+  const webpMedia = buildStickerInputMedia(fakeUploaded, {
+    fileName: 'zalo_sticker_42.webp',
+    kind: 'webp',
+    width: 512,
+    height: 512,
+  });
+  assert.equal(webpMedia._, 'inputMediaUploadedDocument');
+  if (webpMedia._ === 'inputMediaUploadedDocument') {
+    assert.equal(webpMedia.mimeType, 'image/webp');
+    assert.deepEqual(
+      webpMedia.attributes.map((a) => a._),
+      ['documentAttributeFilename', 'documentAttributeSticker', 'documentAttributeImageSize'],
+    );
+  }
+
+  const webmMedia = buildStickerInputMedia(fakeUploaded, {
+    fileName: 'zalo_sticker_99.webm',
+    kind: 'webm',
+    width: 512,
+    height: 512,
+    duration: 2,
+  });
+  assert.equal(webmMedia._, 'inputMediaUploadedDocument');
+  if (webmMedia._ === 'inputMediaUploadedDocument') {
+    assert.equal(webmMedia.mimeType, 'video/webm');
+    assert.deepEqual(
+      webmMedia.attributes.map((a) => a._),
+      ['documentAttributeFilename', 'documentAttributeSticker', 'documentAttributeVideo'],
+    );
+  }
+});

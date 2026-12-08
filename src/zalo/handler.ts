@@ -1,8 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { ThreadType, FriendEventType, MuteAction, MuteDuration } from 'zca-js';
 import { BotKeyboard, type Message, type TelegramClient } from '@mtcute/node';
 import { writeFile } from 'fs/promises';
 import path from 'path';
 import QRCode from 'qrcode';
+import { imageSizeFromFile } from 'image-size/fromFile';
 
 import type { ZaloAPI, ZaloMessage, ZaloMediaContent, ZaloGroupInfoResponse } from './types.js';
 import { appGetGroupInfo, appGetGroupMembersInfo } from './appApi.js';
@@ -22,13 +24,34 @@ import {
   sendPhotoFile,
   sendPhotoGroup,
   sendPollMedia,
-  sendStickerFile,
+  sendUploadedAnimationFile,
+  sendUploadedStickerFile,
   sendVideoFile,
   sendVoiceFile,
+  uploadLocalFile,
+  uploadStickerFile,
+  type StickerMediaKind,
   type TgSendOptions,
 } from '../telegram/mediaSender.js';
 import { config } from '../config.js';
-import { downloadToTemp, downloadToTempFromCandidates, cleanTemp, convertSpriteSheetToGif, sanitizeFileName, runWithConcurrency, formatBytes, getFileSize, LARGE_MEDIA_LOG_BYTES } from '../utils/media.js';
+import {
+  downloadToTemp,
+  downloadToTempFromCandidates,
+  cleanTemp,
+  convertAnimatedImageToMp4,
+  convertAnimatedImageToWebmSticker,
+  convertImageToStickerWebp,
+  convertSpriteSheetToMp4,
+  convertSpriteSheetToWebmSticker,
+  getSpriteSheetLayout,
+  isAnimatedImageFile,
+  sanitizeFileName,
+  runWithConcurrency,
+  formatBytes,
+  getFileSize,
+  LARGE_MEDIA_LOG_BYTES,
+  type WebmStickerResult,
+} from '../utils/media.js';
 import { createSharedTempPath } from '../utils/sharedTemp.js';
 import { applyZaloMarkupHtml, formatGroupMsgHtml, formatGroupMsg, groupCaption, topicName, truncate, escapeHtml } from '../utils/format.js';
 import type { ZaloStyle } from '../utils/format.js';
@@ -56,6 +79,40 @@ import {
 
 const botWrap: NonNullable<TgSendOptions['wrapSend']> = (rpc) => tgQueue(rpc);
 
+const _topicSendLocks = new Map<number, Promise<void>>();
+const _heldTopicLocks = new AsyncLocalStorage<Set<number>>();
+
+/**
+ * Serialize outgoing Telegram send RPCs per topic so multi-message deliveries
+ * (such as group sender header + native sticker) land back-to-back without
+ * interleaving concurrent messages in the same topic. Re-entrant via ALS.
+ */
+async function withTopicSendLock<T>(topicId: number | undefined, fn: () => Promise<T>): Promise<T> {
+  if (topicId === undefined) return fn();
+  const held = _heldTopicLocks.getStore();
+  if (held?.has(topicId)) return fn();
+
+  const prev = _topicSendLocks.get(topicId) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => next, () => next);
+  _topicSendLocks.set(topicId, tail);
+
+  await prev.catch(() => undefined);
+  try {
+    const nextHeld = new Set(held);
+    nextHeld.add(topicId);
+    return await _heldTopicLocks.run(nextHeld, fn);
+  } finally {
+    release();
+    if (_topicSendLocks.get(topicId) === tail) {
+      _topicSendLocks.delete(topicId);
+    }
+  }
+}
+
 /**
  * Send via userClient when `preferUser` is true and User-bot is ready (with
  * automatic fallback to botClient on failure), otherwise send via botClient.
@@ -67,16 +124,21 @@ async function sendTg<T>(
   const { preferUser = false, threadId } = options ?? {};
   if (preferUser && threadId !== undefined && isUserClientReady()) {
     try {
-      return await sendViaUserClient(threadId, fn);
+      return await sendViaUserClient(threadId, (client, userWrap) =>
+        fn(client, (rpc) => withTopicSendLock(threadId, () => userWrap(rpc))),
+      );
     } catch (userErr) {
       console.error('[Zalo→TG] User-bot send failed, fallback to bot:', userErr);
     }
   }
-  return fn(getBotClient(), botWrap);
+  return fn(getBotClient(), (rpc) => withTopicSendLock(threadId, () => botWrap(rpc)));
 }
 
 function sendBotText(htmlText: string, opts: TgSendOptions = {}): Promise<Message> {
-  return sendHtmlText(getBotClient(), config.telegram.groupId, htmlText, { ...opts, wrapSend: botWrap });
+  return sendHtmlText(getBotClient(), config.telegram.groupId, htmlText, {
+    ...opts,
+    wrapSend: (rpc) => withTopicSendLock(opts.threadId, () => botWrap(rpc)),
+  });
 }
 
 // ── Bank card HTML parser ────────────────────────────────────────────────────
@@ -608,37 +670,6 @@ async function sendAnimationWithFallback(
     );
   } catch (videoErr) {
     console.warn('[Zalo→TG] Animation video rejected; sending as document:', videoErr);
-  }
-
-  return sendTg(
-    (client, wrapSend) => sendDocumentFile(client, config.telegram.groupId, localPath, { ...options, fileName, wrapSend }),
-    { preferUser, threadId: options.threadId },
-  );
-}
-
-/** Deliver a static sticker via native sticker, falling back to photo then document. */
-async function sendStaticStickerWithFallback(
-  localPath: string,
-  options: TgSendOptions,
-  fileName: string,
-  preferUser = false,
-): Promise<Message> {
-  try {
-    return await sendTg(
-      (client, wrapSend) => sendStickerFile(client, config.telegram.groupId, localPath, { ...options, wrapSend }),
-      { preferUser, threadId: options.threadId },
-    );
-  } catch (stickerErr) {
-    console.warn('[ZaloHandler] Native sticker rejected; sending as photo:', stickerErr);
-  }
-
-  try {
-    return await sendTg(
-      (client, wrapSend) => sendPhotoFile(client, config.telegram.groupId, localPath, { ...options, wrapSend }),
-      { preferUser, threadId: options.threadId },
-    );
-  } catch (photoErr) {
-    console.warn('[ZaloHandler] Sticker photo rejected; sending as document:', photoErr);
   }
 
   return sendTg(
@@ -1454,6 +1485,131 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           console.warn(`[ZaloHandler] Sticker #${stickerId} forwarded as placeholder: ${reason}`);
         };
 
+        // Group incoming stickers use a 2-message format sent back-to-back:
+        //   1) "<b>SenderName:</b>" (carries replyTo quote if any, sent silently)
+        //   2) Native Sticker (or MP4 Animation fallback)
+        const groupHeaderHtml = isGroupIncoming
+          ? `<b>${escapeHtml(truncate(bridgeSenderName, 64))}:</b>`
+          : undefined;
+        const stickerMsgBase: TgSendOptions = {
+          threadId: topicId,
+          ...(tgBase.silent ? { silent: true } : {}),
+          ...(!groupHeaderHtml && tgBase.replyTo !== undefined ? { replyTo: tgBase.replyTo } : {}),
+        };
+
+        const deliverPreparedNativeSticker = async (opts: {
+          stickerPath: string;
+          kind: StickerMediaKind;
+          fileName: string;
+          width: number;
+          height: number;
+          duration?: number;
+          buildMp4Fallback?: () => Promise<{ path: string; width: number; height: number; duration: number; elapsedMs: number }>;
+        }): Promise<Message> => {
+          const { stickerPath, kind, fileName, width, height, duration, buildMp4Fallback } = opts;
+          return sendTg(async (client, wrapSend) => {
+            const { uploaded } = await uploadStickerFile(client, stickerPath, { fileName, kind });
+            return withTopicSendLock(topicId, async () => {
+              if (groupHeaderHtml) {
+                await sendHtmlText(client, config.telegram.groupId, groupHeaderHtml, {
+                  ...tgBase,
+                  silent: true,
+                  wrapSend,
+                });
+              }
+
+              try {
+                return await sendUploadedStickerFile(client, config.telegram.groupId, uploaded, {
+                  ...stickerMsgBase,
+                  fileName,
+                  kind,
+                  width,
+                  height,
+                  duration,
+                  wrapSend,
+                });
+              } catch (stickerRpcErr) {
+                if (kind === 'webm' && buildMp4Fallback) {
+                  console.warn(`[Zalo→TG] Native .webm sticker #${stickerId} rejected by Telegram RPC; falling back to MP4 animation:`, stickerRpcErr);
+                  const mp4 = await buildMp4Fallback();
+                  try {
+                    const mp4FileName = `zalo_sticker_${stickerId}.mp4`;
+                    try {
+                      return await sendAnimationFile(client, config.telegram.groupId, mp4.path, {
+                        ...stickerMsgBase,
+                        fileName: mp4FileName,
+                        fileMime: 'video/mp4',
+                        width: mp4.width,
+                        height: mp4.height,
+                        duration: mp4.duration,
+                        wrapSend,
+                      });
+                    } catch (animErr) {
+                      console.warn(`[Zalo→TG] MP4 animation rejected for sticker #${stickerId}; trying video:`, animErr);
+                      return await sendVideoFile(client, config.telegram.groupId, mp4.path, {
+                        ...stickerMsgBase,
+                        fileName: mp4FileName,
+                        wrapSend,
+                      });
+                    }
+                  } finally {
+                    await cleanTemp(mp4.path);
+                  }
+                }
+
+                if (kind === 'webp') {
+                  console.warn(`[ZaloHandler] Native WebP sticker #${stickerId} rejected; sending as photo:`, stickerRpcErr);
+                  return await sendPhotoFile(client, config.telegram.groupId, stickerPath, {
+                    ...stickerMsgBase,
+                    fileName,
+                    wrapSend,
+                  });
+                }
+
+                throw stickerRpcErr;
+              }
+            });
+          }, { preferUser: msg.isSelf, threadId: topicId });
+        };
+
+        const deliverPreparedMp4Fallback = async (mp4: {
+          path: string;
+          width: number;
+          height: number;
+          duration: number;
+        }): Promise<Message> => {
+          const mp4FileName = `zalo_sticker_${stickerId}.mp4`;
+          return sendTg(async (client, wrapSend) => {
+            const uploaded = await uploadLocalFile(client, mp4.path, mp4FileName, false, 'video/mp4');
+            return withTopicSendLock(topicId, async () => {
+              if (groupHeaderHtml) {
+                await sendHtmlText(client, config.telegram.groupId, groupHeaderHtml, {
+                  ...tgBase,
+                  silent: true,
+                  wrapSend,
+                });
+              }
+              try {
+                return await sendUploadedAnimationFile(client, config.telegram.groupId, uploaded, {
+                  ...stickerMsgBase,
+                  fileName: mp4FileName,
+                  width: mp4.width,
+                  height: mp4.height,
+                  duration: mp4.duration,
+                  wrapSend,
+                });
+              } catch (animErr) {
+                console.warn(`[Zalo→TG] MP4 animation rejected for sticker #${stickerId}; trying video:`, animErr);
+                return await sendVideoFile(client, config.telegram.groupId, mp4.path, {
+                  ...stickerMsgBase,
+                  fileName: mp4FileName,
+                  wrapSend,
+                });
+              }
+            });
+          }, { preferUser: msg.isSelf, threadId: topicId });
+        };
+
         try {
           let detail: Awaited<ReturnType<typeof api.getStickersDetail>>[number] | undefined =
             (await api.getStickersDetail(stickerId))[0];
@@ -1470,36 +1626,102 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
             return;
           }
 
+          const sendStaticAsWebp = async (
+            sourcePath: string,
+            spriteLayout?: ReturnType<typeof getSpriteSheetLayout>,
+          ): Promise<void> => {
+            const webp = await convertImageToStickerWebp(sourcePath, spriteLayout);
+            try {
+              const sent = await deliverPreparedNativeSticker({
+                stickerPath: webp.path,
+                kind: 'webp',
+                fileName: `zalo_sticker_${stickerId}.webp`,
+                width: webp.width,
+                height: webp.height,
+              });
+              saveTgMapping(sent);
+              console.log(
+                `[Zalo→TG] Static sticker sent: stickerId=${stickerId} ${webp.width}x${webp.height} ${formatBytes(webp.sizeBytes)} convert=${webp.elapsedMs}ms msgId=${sent.id}`,
+              );
+            } finally {
+              await cleanTemp(webp.path);
+            }
+          };
+
+          const deliverAnimatedResult = async (
+            label: string,
+            convertWebm: () => Promise<WebmStickerResult>,
+            convertMp4: () => Promise<{ path: string; width: number; height: number; duration: number; elapsedMs: number }>,
+          ): Promise<void> => {
+            let webmPath: string | undefined;
+            let mp4Path: string | undefined;
+            try {
+              const webmResult = await convertWebm();
+              if (webmResult.ok) {
+                webmPath = webmResult.path;
+                const sent = await deliverPreparedNativeSticker({
+                  stickerPath: webmPath,
+                  kind: 'webm',
+                  fileName: `zalo_sticker_${stickerId}.webm`,
+                  width: webmResult.width,
+                  height: webmResult.height,
+                  duration: webmResult.duration,
+                  buildMp4Fallback: convertMp4,
+                });
+                saveTgMapping(sent);
+                console.log(
+                  `[Zalo→TG] ${label} sent: stickerId=${stickerId} ${webmResult.width}x${webmResult.height} ${formatBytes(webmResult.sizeBytes)} retried=${webmResult.retried} convert=${webmResult.elapsedMs}ms msgId=${sent.id}`,
+                );
+                return;
+              }
+
+              console.warn(
+                `[Zalo→TG] ${label} #${stickerId} still >256KB (${formatBytes(webmResult.sizeBytes)}) after 1 re-encode in ${webmResult.elapsedMs}ms; falling back to MP4 animation`,
+              );
+              const mp4 = await convertMp4();
+              mp4Path = mp4.path;
+              const sent = await deliverPreparedMp4Fallback(mp4);
+              saveTgMapping(sent);
+              console.log(
+                `[Zalo→TG] ${label} MP4 fallback sent: stickerId=${stickerId} ${mp4.width}x${mp4.height} convert=${mp4.elapsedMs}ms msgId=${sent.id}`,
+              );
+            } finally {
+              if (mp4Path) await cleanTemp(mp4Path);
+              if (webmPath) await cleanTemp(webmPath);
+            }
+          };
+
           const isAnimated = Boolean(detail.stickerSpriteUrl && Number(detail.totalFrames) > 1);
           if (isAnimated) {
             let spritePath: string | undefined;
-            let gifPath: string | undefined;
             try {
               spritePath = await downloadToTemp(
                 detail.stickerSpriteUrl,
                 `sticker_sprite_${Date.now()}.png`,
               );
-              gifPath = await convertSpriteSheetToGif(
-                spritePath,
-                Number(detail.totalFrames),
-                Number(detail.duration),
+              const totalFrames = Number(detail.totalFrames);
+              const frameDurationMs = Number(detail.duration);
+              await deliverAnimatedResult(
+                'Animated sticker',
+                () => convertSpriteSheetToWebmSticker(spritePath!, totalFrames, frameDurationMs),
+                () => convertSpriteSheetToMp4(spritePath!, totalFrames, frameDurationMs),
               );
-              const sent = await sendAnimationWithFallback(
-                gifPath,
-                {
-                  ...tgBase,
-                  caption: isGroupIncoming ? `${groupCaption(bridgeSenderName)} <i>(sticker động)</i>` : undefined,
-                },
-                `zalo_sticker_${stickerId}.gif`,
-                msg.isSelf,
-              );
-              saveTgMapping(sent);
-              console.log(`[Zalo→TG] Animated sticker sent: stickerId=${stickerId} frames=${detail.totalFrames} msgId=${sent.id}`);
               return;
             } catch (animatedErr) {
-              console.warn(`[ZaloHandler] Animated sticker #${stickerId} conversion failed; using static frame:`, animatedErr);
+              console.warn(`[ZaloHandler] Animated sticker #${stickerId} WebM/MP4 conversion failed; using static WebP frame:`, animatedErr);
+              if (spritePath) {
+                try {
+                  const dims = await imageSizeFromFile(spritePath);
+                  if (dims.width && dims.height) {
+                    const layout = getSpriteSheetLayout(dims.width, dims.height, Number(detail.totalFrames));
+                    await sendStaticAsWebp(spritePath, layout.frames > 1 ? layout : undefined);
+                    return;
+                  }
+                } catch (spriteStaticErr) {
+                  console.warn(`[ZaloHandler] Static sprite crop fallback failed for #${stickerId}:`, spriteStaticErr);
+                }
+              }
             } finally {
-              if (gifPath) await cleanTemp(gifPath);
               if (spritePath) await cleanTemp(spritePath);
             }
           }
@@ -1512,14 +1734,30 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           const ext = path.extname(new URL(url).pathname).toLowerCase() || '.png';
           const localPath = await downloadToTemp(url, `sticker_${Date.now()}${ext}`);
           try {
-            const sent = await sendStaticStickerWithFallback(
-              localPath,
-              tgOpts,
-              `zalo_sticker_${stickerId}${ext}`,
-              msg.isSelf,
-            );
-            saveTgMapping(sent);
-            console.log(`[Zalo→TG] Sticker sent: stickerId=${stickerId} msgId=${sent.id}`);
+            if (await isAnimatedImageFile(localPath)) {
+              try {
+                await deliverAnimatedResult(
+                  'Animated image sticker',
+                  () => convertAnimatedImageToWebmSticker(localPath),
+                  () => convertAnimatedImageToMp4(localPath),
+                );
+                return;
+              } catch (animImgErr) {
+                console.warn(`[ZaloHandler] Animated image sticker #${stickerId} conversion failed; using static WebP frame:`, animImgErr);
+              }
+            }
+
+            let spriteLayout: ReturnType<typeof getSpriteSheetLayout> | undefined;
+            if (url === detail.stickerSpriteUrl && !detail.stickerWebpUrl && !detail.stickerUrl) {
+              try {
+                const dims = await imageSizeFromFile(localPath);
+                if (dims.width && dims.height) {
+                  const candidate = getSpriteSheetLayout(dims.width, dims.height, Number(detail.totalFrames));
+                  if (candidate.frames > 1) spriteLayout = candidate;
+                }
+              } catch { /* fallback to whole image */ }
+            }
+            await sendStaticAsWebp(localPath, spriteLayout);
           } finally {
             await cleanTemp(localPath);
           }

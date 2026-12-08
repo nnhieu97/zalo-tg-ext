@@ -12,11 +12,15 @@ process.env.DATA_DIR ||= path.join(os.tmpdir(), `zalo-tg-media-test-${process.pi
 
 const {
   cleanTemp,
+  computeScaledEvenDimensions,
+  computeVideoStickerTiming,
+  convertImageToStickerWebp,
   convertTgsToGif,
   detectMediaType,
   downloadToTemp,
   downloadToTempFromCandidates,
   getSpriteSheetLayout,
+  isAnimatedImageBuffer,
   isOggOpusBuffer,
   parseFfmpegDurationSeconds,
   resampleWaveform,
@@ -171,4 +175,74 @@ test('resampleWaveform produces 100 bounded bars matching dynamic amplitude', ()
   assert.ok(bars.every((b) => Number.isInteger(b) && b >= 0 && b <= 31));
   assert.ok(bars[10]! < bars[80]!);
   assert.equal(bars[80], 31);
+});
+
+test('computeScaledEvenDimensions scales longest side to 512 with even dimensions', () => {
+  assert.deepEqual(computeScaledEvenDimensions(130, 130), { width: 512, height: 512 });
+  assert.deepEqual(computeScaledEvenDimensions(300, 151), { width: 512, height: 258 });
+  assert.deepEqual(computeScaledEvenDimensions(151, 300), { width: 258, height: 512 });
+});
+
+test('computeVideoStickerTiming caps duration at 2.95s and respects maxFps', () => {
+  const normal = computeVideoStickerTiming(15, 100, 30);
+  assert.equal(normal.effectiveDurationSec, 1.5);
+  assert.equal(normal.outputFps, 10);
+
+  const highFpsRetry = computeVideoStickerTiming(30, 33, 20);
+  assert.ok(highFpsRetry.effectiveDurationSec <= 2.95);
+  assert.equal(highFpsRetry.outputFps, 20);
+
+  const longSprite = computeVideoStickerTiming(45, 100, 30);
+  assert.equal(longSprite.effectiveDurationSec, 2.95);
+  assert.ok(longSprite.outputFps <= 30);
+});
+
+test('isAnimatedImageBuffer detects APNG and animated WebP while rejecting static files', () => {
+  const pngHdr = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const makePngChunk = (type: string, len = 0) => {
+    const b = Buffer.alloc(12 + len);
+    b.writeUInt32BE(len, 0);
+    b.write(type, 4, 'ascii');
+    return b;
+  };
+  const apng = Buffer.concat([pngHdr, makePngChunk('IHDR', 13), makePngChunk('acTL', 8), makePngChunk('IDAT', 4)]);
+  const staticPng = Buffer.concat([pngHdr, makePngChunk('IHDR', 13), makePngChunk('IDAT', 4)]);
+  assert.equal(isAnimatedImageBuffer(apng), true);
+  assert.equal(isAnimatedImageBuffer(staticPng), false);
+
+  const webpHdr = Buffer.from('RIFF\x20\x00\x00\x00WEBP', 'ascii');
+  const vp8xAnim = Buffer.alloc(18);
+  vp8xAnim.write('VP8X', 0, 'ascii');
+  vp8xAnim.writeUInt32LE(10, 4);
+  vp8xAnim[8] = 0x02;
+  const vp8xStatic = Buffer.alloc(18);
+  vp8xStatic.write('VP8X', 0, 'ascii');
+  vp8xStatic.writeUInt32LE(10, 4);
+  assert.equal(isAnimatedImageBuffer(Buffer.concat([webpHdr, vp8xAnim])), true);
+  assert.equal(isAnimatedImageBuffer(Buffer.concat([webpHdr, vp8xStatic])), false);
+});
+
+test('convertImageToStickerWebp converts PNG and sprite frame 0 into 512px WebP', async () => {
+  const { createCanvas } = await import('@napi-rs/canvas');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'zalo-tg-webp-'));
+  const pngPath = path.join(dir, 'sticker.png');
+  const canvas = createCanvas(260, 130);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = 'rgba(255, 80, 0, 0.8)';
+  ctx.fillRect(0, 0, 130, 130);
+  await writeFile(pngPath, canvas.toBuffer('image/png'));
+
+  const whole = await convertImageToStickerWebp(pngPath);
+  const wholeBuf = await readFile(whole.path);
+  assert.equal(wholeBuf.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(wholeBuf.subarray(8, 12).toString('ascii'), 'WEBP');
+  assert.equal(whole.width, 512);
+  assert.equal(whole.height, 256);
+  await cleanTemp(whole.path);
+
+  const layout = getSpriteSheetLayout(260, 130, 2);
+  const frame0 = await convertImageToStickerWebp(pngPath, layout);
+  assert.equal(frame0.width, 512);
+  assert.equal(frame0.height, 512);
+  await cleanTemp(frame0.path);
 });
