@@ -683,32 +683,42 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     }
 
     const lines: string[] = [`🔍 <b>Kết quả tìm kiếm cho</b> "<i>${escapeHtml(query)}</i>":`];
-    const rows: ReturnType<typeof BotKeyboard.callback>[][] = [];
+    const rows: Parameters<typeof BotKeyboard.inline>[0] = [];
 
     if (directUser) {
       const pname = directUser.display_name || directUser.zalo_name || phone || query;
       const label = directUser.via === 'phone' ? '📱 <b>Tìm theo SĐT:</b>' : '🔎 <b>Tìm theo username:</b>';
-      const hasTopic = store.getTopicByZalo(directUser.uid, ThreadType.User) !== undefined;
+      const existingTopic = store.getTopicByZalo(directUser.uid, ThreadType.User);
       lines.push('', `${label} ${escapeHtml(pname)} (<code>${escapeHtml(directUser.uid)}</code>)`);
       rows.push([
-        BotKeyboard.callback(`💬 Nhắn ${pname.slice(0, 14)}${hasTopic ? ' ✅' : ''}`, `sc:${directUser.uid}`),
+        existingTopic !== undefined
+          ? BotKeyboard.url(`💬 Nhắn ${pname.slice(0, 14)} ✅`, buildTopicUrl(existingTopic))
+          : BotKeyboard.callback(`💬 Nhắn ${pname.slice(0, 14)}`, `sc:${directUser.uid}`),
         BotKeyboard.callback('➕ Kết bạn', `af:${directUser.uid}`),
       ]);
     }
     if (friends.length > 0) {
       lines.push('', `👤 <b>Bạn bè (${friends.length}):</b>`);
       for (const f of friends) {
-        const hasTopic = store.getTopicByZalo(f.userId, ThreadType.User) !== undefined;
+        const existingTopic = store.getTopicByZalo(f.userId, ThreadType.User);
         lines.push(`• ${escapeHtml(f.displayName)} (<code>${escapeHtml(f.userId)}</code>)`);
-        rows.push([BotKeyboard.callback(`👤 ${f.displayName.slice(0, 24)}${hasTopic ? ' ✅' : ''}`, `sc:${f.userId}`)]);
+        rows.push([
+          existingTopic !== undefined
+            ? BotKeyboard.url(`👤 ${f.displayName.slice(0, 24)} ✅`, buildTopicUrl(existingTopic))
+            : BotKeyboard.callback(`👤 ${f.displayName.slice(0, 24)}`, `sc:${f.userId}`),
+        ]);
       }
     }
     if (groups.length > 0) {
       lines.push('', `👥 <b>Nhóm (${groups.length}):</b>`);
       for (const g of groups) {
-        const hasTopic = store.getTopicByZalo(g.groupId, ThreadType.Group) !== undefined;
+        const existingTopic = store.getTopicByZalo(g.groupId, ThreadType.Group);
         lines.push(`• ${escapeHtml(g.name)} (<code>${escapeHtml(g.groupId)}</code>)`);
-        rows.push([BotKeyboard.callback(`👥 ${g.name.slice(0, 24)}${hasTopic ? ' ✅' : ''}`, `sg:${g.groupId}`)]);
+        rows.push([
+          existingTopic !== undefined
+            ? BotKeyboard.url(`👥 ${g.name.slice(0, 24)} ✅`, buildTopicUrl(existingTopic))
+            : BotKeyboard.callback(`👥 ${g.name.slice(0, 24)}`, `sg:${g.groupId}`),
+        ]);
       }
     }
 

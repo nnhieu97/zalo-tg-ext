@@ -29,14 +29,12 @@ import {
 
 const ADMIN_MEMBERS_PAGE_SIZE = 10;
 
-/** Ensure Zalo topic exists for a user or group and return its Telegram topicId. */
-async function ensureTopic(
+/** Create a topic on Telegram and save its mapping in `store`. */
+async function createMappedTopic(
   zaloId: string,
   threadType: 0 | 1,
   name: string,
 ): Promise<number> {
-  const existing = store.getTopicByZalo(zaloId, threadType);
-  if (existing) return existing;
   const title = (threadType === ThreadType.Group ? `👥 ${name}` : `👤 ${name}`).slice(0, 128);
   const created = await getBotClient().createForumTopic({
     chatId: config.telegram.groupId,
@@ -47,7 +45,7 @@ async function ensureTopic(
   return topicId;
 }
 
-/** Open or create a topic and reply with its deep-link. */
+/** Open or create a topic, ping/welcome inside it, and turn the clicked button into a topic link. */
 async function openOrCreateTopicCallback(
   upd: CallbackQueryContext,
   zaloId: string,
@@ -55,12 +53,55 @@ async function openOrCreateTopicCallback(
   fallbackName: string,
 ): Promise<void> {
   try {
-    const topicId = await ensureTopic(zaloId, threadType, fallbackName);
-    await upd.answer({ text: '✅ Đã mở topic' });
-    await upd.editMessage({
-      text: toMtcuteHtml(`✅ Topic cho <b>${escapeHtml(fallbackName)}</b>: <a href="${buildTopicUrl(topicId)}">Mở tại đây</a>`),
-      disableWebPreview: true,
-    }).catch(() => undefined);
+    let topicId = store.getTopicByZalo(zaloId, threadType);
+    let isNew = false;
+
+    if (topicId !== undefined) {
+      try {
+        await sendBotHtml(config.telegram.groupId, '💬 Topic đang hoạt động. Nhấn để xem.', {
+          replyTo: topicId,
+          replyMarkup: BotKeyboard.inline([[BotKeyboard.url('Mở topic ↗', buildTopicUrl(topicId))]]),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/thread not found|TOPIC_DELETED|TOPIC_CLOSED|TOPIC_ID_INVALID/i.test(msg)) {
+          store.remove(topicId);
+          topicId = undefined;
+        }
+      }
+    }
+
+    if (topicId === undefined) {
+      topicId = await createMappedTopic(zaloId, threadType, fallbackName);
+      isNew = true;
+      await sendBotHtml(
+        config.telegram.groupId,
+        threadType === ThreadType.Group
+          ? `✅ Đã tạo topic cho nhóm <b>${escapeHtml(fallbackName)}</b>.\nTin nhắn từ nhóm sẽ xuất hiện tại đây.`
+          : `✅ Đã tạo topic cho <b>${escapeHtml(fallbackName)}</b>.\nNhắn tin tại đây để chat với họ qua Zalo.`,
+        { replyTo: topicId },
+      ).catch(() => undefined);
+    }
+
+    await upd.answer({ text: isNew ? '✅ Đã tạo topic!' : 'ℹ️ Topic đã tồn tại' });
+
+    const searchMsg = await upd.getMessage().catch(() => null);
+    const dataStr = upd.dataStr ?? '';
+    if (searchMsg?.markup?.type === 'inline' && dataStr) {
+      const nextRows = searchMsg.markup.buttons.map((row) =>
+        row.map((btn) => {
+          if (
+            btn.type._ === 'inlineButtonTypeCallback'
+            && Buffer.from(btn.type.data).toString('utf8') === dataStr
+          ) {
+            const label = btn.text.endsWith(' ✅') ? btn.text : `${btn.text} ✅`;
+            return BotKeyboard.url(label, buildTopicUrl(topicId));
+          }
+          return btn;
+        }),
+      );
+      await upd.editMessage({ replyMarkup: BotKeyboard.inline(nextRows) }).catch(() => undefined);
+    }
   } catch (err) {
     await upd.answer({ text: `❌ Lỗi tạo topic: ${String(err)}`, alert: true }).catch(() => undefined);
   }
