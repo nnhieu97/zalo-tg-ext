@@ -151,6 +151,59 @@ function getCommandArg(msg: MessageContext): string {
   return (msg.text ?? '').replace(/^\/\S+(?:\s+|$)/, '').trim();
 }
 
+let _friendsSync: Promise<void> | null = null;
+let _groupsSync: Promise<void> | null = null;
+
+async function refreshFriendsCache(api: ZaloAPI, force = false): Promise<void> {
+  if (!force && friendsCache.isFresh()) return;
+  if (_friendsSync) return _friendsSync;
+  _friendsSync = (async () => {
+    const friends = await api.getAllFriends().catch(() => null as any);
+    if (!Array.isArray(friends)) return;
+    friendsCache.set(friends.map((f: any) => ({
+      userId: String(f.userId ?? f.uid ?? ''),
+      displayName: String(f.displayName ?? f.zaloName ?? f.username ?? f.userId ?? ''),
+      avatar: f.avatar,
+    })).filter((f) => f.userId));
+    for (const f of friendsCache.search('', Number.MAX_SAFE_INTEGER)) {
+      userCache.save(f.userId, f.displayName);
+    }
+  })().finally(() => { _friendsSync = null; });
+  return _friendsSync;
+}
+
+async function refreshGroupsCache(api: ZaloAPI, force = false): Promise<void> {
+  if (!force && groupsCache.isFresh()) return;
+  if (_groupsSync) return _groupsSync;
+  _groupsSync = (async () => {
+    const groupsResp = await api.getAllGroups().catch(() => null as any);
+    const gIds = Object.keys(groupsResp?.gridVerMap ?? {});
+    if (gIds.length === 0) return;
+    const gList: Array<{ groupId: string; name: string; totalMember: number }> = [];
+    for (let i = 0; i < gIds.length; i += 20) {
+      const batch = gIds.slice(i, i + 20);
+      const info = await api.getGroupInfo(batch).catch(() => null) as any;
+      const map = info?.gridInfoMap ?? {};
+      for (const gid of batch) {
+        const g = map[gid];
+        const tid = store.getTopicByZalo(gid, ThreadType.Group);
+        const mappedName = tid ? store.getEntryByTopic(tid)?.name : undefined;
+        if (g) {
+          gList.push({
+            groupId: gid,
+            name: String(g.name || mappedName || gid),
+            totalMember: Number(g.totalMember ?? 0),
+          });
+        } else if (mappedName) {
+          gList.push({ groupId: gid, name: mappedName, totalMember: 0 });
+        }
+      }
+    }
+    if (gList.length > 0) groupsCache.set(gList);
+  })().finally(() => { _groupsSync = null; });
+  return _groupsSync;
+}
+
 /** Guard helper for commands that must run inside a mapped topic in the bridge group. */
 async function requireMappedTopic(
   msg: MessageContext,
@@ -598,27 +651,33 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     }
   });
 
-  // /search <tên hoặc SĐT>
+  // /search <tên, @username hoặc SĐT>
   dp.onNewMessage(filters.command('search'), async (msg) => {
     if (msg.chat.id !== config.telegram.groupId) return;
     const topicId = getTopicId(msg);
     const query = getCommandArg(msg);
     if (!query) {
-      await sendBotHtml(config.telegram.groupId, '⚠️ Dùng: <code>/search &lt;tên bạn bè / nhóm / SĐT&gt;</code>', { replyTo: topicId });
+      await sendBotHtml(config.telegram.groupId, '⚠️ Dùng: <code>/search &lt;tên bạn bè / nhóm / @username / SĐT&gt;</code>', { replyTo: topicId });
       return;
+    }
+
+    if (state.currentApi) {
+      await Promise.all([refreshFriendsCache(state.currentApi), refreshGroupsCache(state.currentApi)]);
     }
 
     const friends = friendsCache.search(query, 8);
     const groups = groupsCache.search(query, 8);
     const phone = normalizePhoneSearchQuery(query);
-    let phoneUser: { uid: string; display_name?: string; zalo_name?: string; phone?: string } | null = null;
+    let directUser: { uid: string; display_name?: string; zalo_name?: string; via: 'phone' | 'username' } | null = null;
 
-    if (phone && state.currentApi) {
+    if (state.currentApi) {
       try {
-        const res = await state.currentApi.findUser(phone);
+        const res = phone
+          ? await state.currentApi.findUser(phone)
+          : (!/\s/.test(query) ? await state.currentApi.findUserByUsername(query.replace(/^@/, '')) : null);
         if (res?.uid) {
-          userCache.save(String(res.uid), res.display_name || res.zalo_name || phone);
-          phoneUser = { ...res, uid: String(res.uid) };
+          userCache.save(String(res.uid), res.display_name || res.zalo_name || query);
+          directUser = { ...res, uid: String(res.uid), via: phone ? 'phone' : 'username' };
         }
       } catch { /* ignore not found */ }
     }
@@ -626,30 +685,34 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     const lines: string[] = [`🔍 <b>Kết quả tìm kiếm cho</b> "<i>${escapeHtml(query)}</i>":`];
     const rows: ReturnType<typeof BotKeyboard.callback>[][] = [];
 
-    if (phoneUser) {
-      const pname = phoneUser.display_name || phoneUser.zalo_name || phone!;
-      lines.push('', `📱 <b>Tìm theo SĐT:</b> ${escapeHtml(pname)} (<code>${escapeHtml(phoneUser.uid)}</code>)`);
+    if (directUser) {
+      const pname = directUser.display_name || directUser.zalo_name || phone || query;
+      const label = directUser.via === 'phone' ? '📱 <b>Tìm theo SĐT:</b>' : '🔎 <b>Tìm theo username:</b>';
+      const hasTopic = store.getTopicByZalo(directUser.uid, ThreadType.User) !== undefined;
+      lines.push('', `${label} ${escapeHtml(pname)} (<code>${escapeHtml(directUser.uid)}</code>)`);
       rows.push([
-        BotKeyboard.callback(`💬 Nhắn ${pname.slice(0, 14)}`, `sc:${phoneUser.uid}`),
-        BotKeyboard.callback('➕ Kết bạn', `af:${phoneUser.uid}`),
+        BotKeyboard.callback(`💬 Nhắn ${pname.slice(0, 14)}${hasTopic ? ' ✅' : ''}`, `sc:${directUser.uid}`),
+        BotKeyboard.callback('➕ Kết bạn', `af:${directUser.uid}`),
       ]);
     }
     if (friends.length > 0) {
       lines.push('', `👤 <b>Bạn bè (${friends.length}):</b>`);
       for (const f of friends) {
+        const hasTopic = store.getTopicByZalo(f.userId, ThreadType.User) !== undefined;
         lines.push(`• ${escapeHtml(f.displayName)} (<code>${escapeHtml(f.userId)}</code>)`);
-        rows.push([BotKeyboard.callback(`👤 ${f.displayName.slice(0, 26)}`, `sc:${f.userId}`)]);
+        rows.push([BotKeyboard.callback(`👤 ${f.displayName.slice(0, 24)}${hasTopic ? ' ✅' : ''}`, `sc:${f.userId}`)]);
       }
     }
     if (groups.length > 0) {
       lines.push('', `👥 <b>Nhóm (${groups.length}):</b>`);
       for (const g of groups) {
+        const hasTopic = store.getTopicByZalo(g.groupId, ThreadType.Group) !== undefined;
         lines.push(`• ${escapeHtml(g.name)} (<code>${escapeHtml(g.groupId)}</code>)`);
-        rows.push([BotKeyboard.callback(`👥 ${g.name.slice(0, 26)}`, `sg:${g.groupId}`)]);
+        rows.push([BotKeyboard.callback(`👥 ${g.name.slice(0, 24)}${hasTopic ? ' ✅' : ''}`, `sg:${g.groupId}`)]);
       }
     }
 
-    if (!phoneUser && friends.length === 0 && groups.length === 0) {
+    if (!directUser && friends.length === 0 && groups.length === 0) {
       await sendBotPlain(config.telegram.groupId, `🔍 Không tìm thấy kết quả cho "${query}".`, { replyTo: topicId });
       return;
     }
@@ -665,6 +728,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     if (msg.chat.id !== config.telegram.groupId) return;
     const topicId = getTopicId(msg);
     const query = getCommandArg(msg);
+    if (state.currentApi) await refreshGroupsCache(state.currentApi);
     const groups = groupsCache.search(query, 12);
     if (groups.length === 0) {
       await sendBotPlain(config.telegram.groupId, '📭 Không có nhóm nào khớp (hãy chạy /seed nếu danh sách nhóm trống).', { replyTo: topicId });
@@ -831,38 +895,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     const api = state.currentApi;
     await sendBotPlain(config.telegram.groupId, '🔄 Đang đồng bộ lại danh sách bạn bè & nhóm từ Zalo...', { replyTo: topicId });
     try {
-      const [friends, groupsResp] = await Promise.all([
-        api.getAllFriends().catch(() => [] as any[]),
-        api.getAllGroups().catch(() => null as any),
-      ]);
-      if (Array.isArray(friends)) {
-        friendsCache.set(friends.map((f: any) => ({
-          userId: String(f.userId ?? f.uid ?? ''),
-          displayName: String(f.displayName ?? f.zaloName ?? f.username ?? f.userId ?? ''),
-          avatar: f.avatar,
-        })).filter((f) => f.userId));
-        for (const f of friendsCache.search('', Number.MAX_SAFE_INTEGER)) {
-          userCache.save(f.userId, f.displayName);
-        }
-      }
-      const gIds = Object.keys(groupsResp?.gridVerMap ?? {});
-      const gList: Array<{ groupId: string; name: string; totalMember: number }> = [];
-      for (let i = 0; i < gIds.length; i += 20) {
-        const batch = gIds.slice(i, i + 20);
-        const info = await api.getGroupInfo(batch).catch(() => null) as any;
-        const map = info?.gridInfoMap ?? {};
-        for (const gid of batch) {
-          const g = map[gid];
-          if (g) {
-            gList.push({
-              groupId: gid,
-              name: String(g.name || gid),
-              totalMember: Number(g.totalMember ?? 0),
-            });
-          }
-        }
-      }
-      if (gList.length > 0) groupsCache.set(gList);
+      await Promise.all([refreshFriendsCache(api, true), refreshGroupsCache(api, true)]);
 
       await sendBotHtml(
         config.telegram.groupId,
