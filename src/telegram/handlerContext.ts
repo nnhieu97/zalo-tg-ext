@@ -6,8 +6,10 @@ import type { ZaloAPI } from '../zalo/types.js';
 import { config } from '../config.js';
 import {
   aliasCache,
+  markRecalled,
   msgStore,
   pollStore,
+  recallNotifiedStore,
   sentMsgStore,
   userCache,
   type PollEntry,
@@ -331,4 +333,43 @@ export async function doLockPoll(entry: PollEntry, api: ZaloAPI): Promise<void> 
     ).catch(() => undefined);
   }
   await refreshPollScore(entry, api, true);
+}
+
+/**
+ * Recall a sent message on Zalo, suppress duplicate undo notifications from Zalo,
+ * and reply to the mapped Telegram message with an italic system notice.
+ */
+export async function recallSentMessage(
+  api: ZaloAPI,
+  params: {
+    chatId?: number;
+    tgMsgId: number;
+    msgId: string;
+    cliMsgId: string;
+    zaloId: string;
+    threadType: ThreadType;
+    noticeHtml?: string;
+  },
+): Promise<void> {
+  const {
+    chatId = config.telegram.groupId,
+    tgMsgId,
+    msgId,
+    cliMsgId,
+    zaloId,
+    threadType,
+    noticeHtml = '<i>🗑 Bạn đã thu hồi tin nhắn này trên Zalo</i>',
+  } = params;
+
+  await withZaloRetry(
+    () => api.undo({ msgId, cliMsgId }, zaloId, threadType),
+    'undo',
+  );
+  markRecalled(msgId);
+  recallNotifiedStore.markIfFirst(msgId);
+  if (cliMsgId !== msgId) {
+    markRecalled(cliMsgId);
+    recallNotifiedStore.markIfFirst(cliMsgId);
+  }
+  await sendBotHtml(chatId, noticeHtml, { replyTo: tgMsgId });
 }

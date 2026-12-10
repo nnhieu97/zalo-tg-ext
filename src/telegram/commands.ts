@@ -13,7 +13,6 @@ import {
   sentMsgStore,
   store,
   userCache,
-  markRecalled,
   type TopicEntry,
 } from '../store.js';
 import { getAutoReplyState, setAutoReplyEnabled, AUTO_REPLY_COOLDOWN_MIN, AUTO_REPLY_MAX_PER_HOUR } from '../zalo/autoReply.js';
@@ -42,6 +41,7 @@ import {
   getTopicId,
   hasRestartSupervisor,
   normalizePhoneSearchQuery,
+  recallSentMessage,
   requireTelegramOperator,
   sendBotHtml,
   sendBotPlain,
@@ -639,13 +639,13 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
       return;
     }
     try {
-      await withZaloRetry(
-        () => ctx.api.undo({ msgId, cliMsgId }, info.zaloId, info.threadType),
-        'undo',
-      );
-      markRecalled(msgId);
-      await getBotClient().deleteMessagesById(config.telegram.groupId, [replyToMsgId]).catch(() => undefined);
-      await sendBotPlain(config.telegram.groupId, '🗑 Đã thu hồi tin nhắn trên Zalo.', { replyTo: ctx.topicId });
+      await recallSentMessage(ctx.api, {
+        tgMsgId: replyToMsgId,
+        msgId,
+        cliMsgId,
+        zaloId: info.zaloId,
+        threadType: info.threadType,
+      });
     } catch (err) {
       await sendBotPlain(config.telegram.groupId, `❌ Không thể thu hồi: ${String(err)}`, { replyTo: ctx.topicId });
     }

@@ -2,14 +2,13 @@ import type { Dispatcher } from '@mtcute/dispatcher';
 import { Reactions, ThreadType } from 'zca-js';
 import { config } from '../config.js';
 import {
-  markRecalled,
   msgStore,
   reactionEchoStore,
   sentMsgStore,
   tgReactionEchoStore,
 } from '../store.js';
 import { withZaloRetry } from '../utils/zaloRetry.js';
-import type { TelegramBridgeState } from './handlerContext.js';
+import { recallSentMessage, type TelegramBridgeState } from './handlerContext.js';
 import { getUserSelfId } from './userClient.js';
 
 const TG_TO_ZALO: Record<string, Reactions> = {
@@ -99,12 +98,15 @@ export function registerReactions(dp: Dispatcher, state: TelegramBridgeState): v
     // 🙈 recall gesture on our own sent message
     if (added.includes('🙈') && sent && targetMsgId && targetCliMsgId && targetCliMsgId !== '0') {
       try {
-        await withZaloRetry(
-          () => api.undo({ msgId: targetMsgId, cliMsgId: targetCliMsgId }, sent.zaloId, sent.threadType),
-          'undo',
-        );
-        markRecalled(targetMsgId);
-        await upd.client.deleteMessagesById(upd.chat.id, [upd.messageId]).catch(() => undefined);
+        await recallSentMessage(api, {
+          chatId: upd.chat.id,
+          tgMsgId: upd.messageId,
+          msgId: targetMsgId,
+          cliMsgId: targetCliMsgId,
+          zaloId: sent.zaloId,
+          threadType: sent.threadType,
+          noticeHtml: '<i>🗑 Bạn đã thu hồi tin nhắn này trên Zalo.</i>',
+        });
         return;
       } catch (err) {
         console.error('[TG→Zalo] Failed recall via 🙈 reaction:', err);
