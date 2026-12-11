@@ -43,7 +43,7 @@ import {
   recallSentMessage,
   requireTelegramOperator,
   sendBotHtml,
-  sendBotPlain,
+  sendBotNotice,
   type TelegramBridgeState,
 } from './handlerContext.js';
 
@@ -108,11 +108,11 @@ function startWebQrLogin(
   onLogin: (api: ZaloAPI) => void,
 ): void {
   if (qrLoginInProgress) {
-    void sendBotPlain(chatId, '⏳ Đang có phiên đăng nhập Web đang chạy. Vui lòng chờ...', { replyTo: threadId });
+    void sendBotNotice(chatId, '⏳ Đang có phiên đăng nhập Web đang chạy. Vui lòng chờ...', { replyTo: threadId });
     return;
   }
   if (appLoginInProgress) {
-    void sendBotPlain(chatId, '⏳ Đang có phiên đăng nhập App đang chạy. Vui lòng chờ...', { replyTo: threadId });
+    void sendBotNotice(chatId, '⏳ Đang có phiên đăng nhập App đang chạy. Vui lòng chờ...', { replyTo: threadId });
     return;
   }
 
@@ -122,22 +122,22 @@ function startWebQrLogin(
 
   void (async () => {
     try {
-      await sendBotPlain(chatId, '🔄 Đang tạo mã QR Zalo (Web)...', { replyTo: threadId });
+      await sendBotNotice(chatId, '🔄 Đang tạo mã QR Zalo (Web)...', { replyTo: threadId });
       const newApi = await triggerQRLogin({
         onQRReady: async (imagePath) => {
           await sendQrPhoto(chatId, threadId, imagePath, 'web', session.id);
         },
         onScanned: async () => {
-          await sendBotPlain(chatId, '✅ Đã quét! Đang hoàn tất đăng nhập...', { replyTo: threadId });
+          await sendBotNotice(chatId, '✅ Đã quét! Đang hoàn tất đăng nhập...', { replyTo: threadId });
         },
         onSuccess: async () => {
-          await sendBotPlain(chatId, '🎉 Đăng nhập Zalo thành công! Bridge đang hoạt động.', { replyTo: threadId });
+          await sendBotNotice(chatId, '🎉 Đăng nhập Zalo thành công! Bridge đang hoạt động.', { replyTo: threadId });
         },
       });
       onLogin(newApi);
     } catch (err) {
       if (session.cancelled) return;
-      await sendBotPlain(chatId, `❌ Đăng nhập thất bại: ${String(err)}`, { replyTo: threadId }).catch(() => undefined);
+      await sendBotNotice(chatId, `❌ Đăng nhập thất bại: ${String(err)}.`, { replyTo: threadId }).catch(() => undefined);
     } finally {
       qrLoginInProgress = false;
       if (activeWebLoginSession === session) activeWebLoginSession = null;
@@ -212,20 +212,20 @@ async function requireMappedTopic(
   if (msg.chat.id !== config.telegram.groupId) return null;
   const topicId = getTopicId(msg);
   if (!topicId) {
-    await sendBotPlain(config.telegram.groupId, '⚠️ Hãy chạy lệnh này trong topic của một cuộc trò chuyện.').catch(() => undefined);
+    await sendBotNotice(config.telegram.groupId, '⚠️ Hãy chạy lệnh này trong topic của một cuộc trò chuyện.').catch(() => undefined);
     return null;
   }
   const entry = store.getEntryByTopic(topicId);
   if (!entry) {
-    await sendBotPlain(config.telegram.groupId, '❌ Topic này chưa được map.', { replyTo: topicId }).catch(() => undefined);
+    await sendBotNotice(config.telegram.groupId, '❌ Topic này chưa được map.', { replyTo: topicId }).catch(() => undefined);
     return null;
   }
   if (opts?.groupOnly && entry.type !== ThreadType.Group) {
-    await sendBotPlain(config.telegram.groupId, '❌ Topic này không phải nhóm Zalo.', { replyTo: topicId }).catch(() => undefined);
+    await sendBotNotice(config.telegram.groupId, '❌ Topic này không phải nhóm Zalo.', { replyTo: topicId }).catch(() => undefined);
     return null;
   }
   if (!state.currentApi) {
-    await sendBotPlain(config.telegram.groupId, '❌ Zalo chưa kết nối.', { replyTo: topicId }).catch(() => undefined);
+    await sendBotNotice(config.telegram.groupId, '❌ Zalo chưa kết nối.', { replyTo: topicId }).catch(() => undefined);
     return null;
   }
   return { topicId, entry, api: state.currentApi };
@@ -358,11 +358,11 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     const threadId = isFromGroup ? getTopicId(msg) : undefined;
 
     if (appLoginInProgress) {
-      await sendBotPlain(chatId, '⏳ Đang có phiên đăng nhập App đang chạy. Vui lòng chờ...', { replyTo: threadId });
+      await sendBotNotice(chatId, '⏳ Đang có phiên đăng nhập App đang chạy. Vui lòng chờ...', { replyTo: threadId });
       return;
     }
     if (qrLoginInProgress) {
-      await sendBotPlain(chatId, '⏳ Đang có phiên đăng nhập Web đang chạy. Vui lòng chờ...', { replyTo: threadId });
+      await sendBotNotice(chatId, '⏳ Đang có phiên đăng nhập Web đang chạy. Vui lòng chờ...', { replyTo: threadId });
       return;
     }
 
@@ -372,16 +372,16 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
 
     void (async () => {
       try {
-        await sendBotPlain(chatId, '🔄 Đang tạo mã QR Zalo (PC App API)...', { replyTo: threadId });
+        await sendBotNotice(chatId, '🔄 Đang tạo mã QR Zalo (PC App API)...', { replyTo: threadId });
         const newApi = await triggerAppLogin({
           onQRReady: async (imagePath) => {
             await sendQrPhoto(chatId, threadId, imagePath, 'app', session.id);
           },
           onScanned: async () => {
-            await sendBotPlain(chatId, '✅ Đã quét! Đang lấy thông tin đăng nhập...', { replyTo: threadId });
+            await sendBotNotice(chatId, '✅ Đã quét! Đang lấy thông tin đăng nhập...', { replyTo: threadId });
           },
           onSuccess: async () => {
-            await sendBotPlain(chatId, '🎉 Đăng nhập Zalo (App API) thành công! Bridge đang hoạt động.', { replyTo: threadId });
+            await sendBotNotice(chatId, '🎉 Đăng nhập Zalo (App API) thành công! Bridge đang hoạt động.', { replyTo: threadId });
           },
         });
         invalidateAppSession();
@@ -390,7 +390,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
         void Promise.resolve(state.onZaloLogin(newApi)).catch((e: unknown) => console.error('[/loginapp] onZaloLogin error:', e));
       } catch (err) {
         if (session.cancelled) return;
-        await sendBotPlain(chatId, `❌ Đăng nhập App thất bại: ${String(err)}`, { replyTo: threadId }).catch(() => undefined);
+        await sendBotNotice(chatId, `❌ Đăng nhập App thất bại: ${String(err)}.`, { replyTo: threadId }).catch(() => undefined);
       } finally {
         appLoginInProgress = false;
         if (activeAppLoginSession === session) activeAppLoginSession = null;
@@ -403,18 +403,18 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     if (msg.chat.id !== config.telegram.groupId) return;
     const threadId = getTopicId(msg);
     if (!await isTelegramGroupAdmin(msg.sender.id, getBotClient())) {
-      await sendBotPlain(config.telegram.groupId, '⛔ Chỉ admin Telegram mới có thể khởi động lại bridge.', { replyTo: threadId });
+      await sendBotNotice(config.telegram.groupId, '⛔ Chỉ admin Telegram mới có thể khởi động lại bridge.', { replyTo: threadId });
       return;
     }
     if (!hasRestartSupervisor()) {
       await sendBotHtml(
         config.telegram.groupId,
-        '⚠️ Không có process supervisor. Hãy chạy bridge bằng <code>./run.sh</code> rồi thử lại.',
+        '<i>⚠️ Không có process supervisor. Hãy chạy bridge bằng <code>./run.sh</code> rồi thử lại.</i>',
         { replyTo: threadId },
       );
       return;
     }
-    await sendBotPlain(config.telegram.groupId, '⚠️ Khởi động lại bridge? Bot sẽ gián đoạn vài giây.', {
+    await sendBotNotice(config.telegram.groupId, '⚠️ Khởi động lại bridge? Bot sẽ gián đoạn vài giây.', {
       replyTo: threadId,
       replyMarkup: BotKeyboard.inline([[
         BotKeyboard.callback('🔄 Khởi động lại', `restart:confirm:${msg.sender.id}`),
@@ -428,14 +428,14 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     if (msg.chat.id !== config.telegram.groupId) return;
     const threadId = getTopicId(msg);
     if (!await isTelegramGroupAdmin(msg.sender.id, getBotClient())) {
-      await sendBotPlain(config.telegram.groupId, '⛔ Chỉ admin Telegram mới có thể cấu hình bridge.', { replyTo: threadId });
+      await sendBotNotice(config.telegram.groupId, '⛔ Chỉ admin Telegram mới có thể cấu hình bridge.', { replyTo: threadId });
       return;
     }
     if (hasActiveSetup(msg.sender.id)) {
-      await sendBotPlain(config.telegram.groupId, '⚙️ Đang có phiên cấu hình — hoàn tất nó trước (hoặc bấm Huỷ).', { replyTo: threadId });
+      await sendBotNotice(config.telegram.groupId, '⚙️ Đang có phiên cấu hình — hoàn tất nó trước (hoặc bấm Huỷ).', { replyTo: threadId });
       return;
     }
-    await sendBotPlain(
+    await sendBotNotice(
       config.telegram.groupId,
       '⚙️ Bắt đầu cấu hình bridge. Trả lời từng bước — các biến boolean dùng nút bấm, các biến khác nhập tin nhắn trong nhóm.',
       { replyTo: threadId },
@@ -452,7 +452,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     if (arg === 'list' || (!topicId && !arg)) {
       const entries = store.all();
       if (entries.length === 0) {
-        await sendBotPlain(config.telegram.groupId, '📭 Chưa có topic nào.', { replyTo: topicId });
+        await sendBotNotice(config.telegram.groupId, '📭 Chưa có topic nào.', { replyTo: topicId });
         return;
       }
       const lines = entries.map((e, i) => {
@@ -464,12 +464,12 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     }
 
     if (!topicId) {
-      await sendBotHtml(config.telegram.groupId, '⚠️ Dùng <code>/topic list</code> ở General hoặc chạy <code>/topic info</code> / <code>/topic delete</code> trong topic.');
+      await sendBotHtml(config.telegram.groupId, '<i>⚠️ Dùng <code>/topic list</code> ở General hoặc chạy <code>/topic info</code> / <code>/topic delete</code> trong topic.</i>');
       return;
     }
     const entry = store.getEntryByTopic(topicId);
     if (!entry) {
-      await sendBotPlain(config.telegram.groupId, '❌ Topic này chưa được map.', { replyTo: topicId });
+      await sendBotNotice(config.telegram.groupId, '❌ Topic này chưa được map.', { replyTo: topicId });
       return;
     }
 
@@ -480,7 +480,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
         topicId,
         closed: true,
       }).catch(() => undefined);
-      await sendBotHtml(config.telegram.groupId, `🗑 Đã xoá mapping cho <b>${escapeHtml(entry.name)}</b>.`, { replyTo: topicId });
+      await sendBotHtml(config.telegram.groupId, `<i>🗑 Đã xoá mapping cho <b>${escapeHtml(entry.name)}</b>.</i>`, { replyTo: topicId });
       return;
     }
 
@@ -511,18 +511,18 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     const rawCount = parseInt(getCommandArg(msg), 10);
     const count = Number.isFinite(rawCount) && rawCount > 0 ? Math.min(rawCount, 100) : 20;
 
-    await sendBotPlain(config.telegram.groupId, `⏳ Đang lấy tối đa ${count} tin nhắn gần nhất...`, { replyTo: ctx.topicId });
+    await sendBotNotice(config.telegram.groupId, `⏳ Đang lấy tối đa ${count} tin nhắn gần nhất...`, { replyTo: ctx.topicId });
     try {
       const msgs = await requestGroupHistory(ctx.api, ctx.entry.zaloId, count);
       const targetMsgs = msgs.filter((m) => m.threadId === ctx.entry.zaloId);
       if (targetMsgs.length === 0) {
-        await sendBotPlain(config.telegram.groupId, '📭 Không tìm thấy tin nhắn lịch sử cho nhóm này.', { replyTo: ctx.topicId });
+        await sendBotNotice(config.telegram.groupId, '📭 Không tìm thấy tin nhắn lịch sử cho nhóm này.', { replyTo: ctx.topicId });
         return;
       }
       const processed = await replayHistoryMessages(targetMsgs);
-      await sendBotPlain(config.telegram.groupId, `✅ Đã đồng bộ lại ${processed} tin nhắn lịch sử.`, { replyTo: ctx.topicId });
+      await sendBotNotice(config.telegram.groupId, `✅ Đã đồng bộ lại ${processed} tin nhắn lịch sử.`, { replyTo: ctx.topicId });
     } catch (err) {
-      await sendBotPlain(config.telegram.groupId, `❌ Lỗi lấy lịch sử: ${String(err)}`, { replyTo: ctx.topicId });
+      await sendBotNotice(config.telegram.groupId, `❌ Lỗi lấy lịch sử: ${String(err)}.`, { replyTo: ctx.topicId });
     }
   });
 
@@ -535,7 +535,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
 
     if (lower === 'off') {
       const s = setAutoReplyEnabled(false);
-      await sendBotHtml(config.telegram.groupId, `🔕 Đã <b>tắt</b> tự động trả lời DM.\nNội dung lưu: <i>${escapeHtml(s.message || '(trống)')}</i>`, { replyTo: topicId });
+      await sendBotHtml(config.telegram.groupId, `<i>🔕 Đã <b>tắt</b> tự động trả lời DM. Nội dung lưu: ${escapeHtml(s.message || '(trống)')}.</i>`, { replyTo: topicId });
       return;
     }
 
@@ -543,13 +543,13 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
       const text = arg.slice(2).trim();
       const prev = getAutoReplyState();
       if (!text && !prev.message.trim()) {
-        await sendBotHtml(config.telegram.groupId, '⚠️ Hãy nhập nội dung: <code>/autoreply on Tôi đang bận, sẽ trả lời sau</code>', { replyTo: topicId });
+        await sendBotHtml(config.telegram.groupId, '<i>⚠️ Hãy nhập nội dung: <code>/autoreply on Tôi đang bận, sẽ trả lời sau</code>.</i>', { replyTo: topicId });
         return;
       }
       const s = setAutoReplyEnabled(true, text || undefined);
       await sendBotHtml(
         config.telegram.groupId,
-        `🔔 Đã <b>bật</b> tự động trả lời DM:\n"<i>${escapeHtml(s.message)}</i>"\n\n🛡 Cooldown: ${AUTO_REPLY_COOLDOWN_MIN} phút/người, tối đa ${AUTO_REPLY_MAX_PER_HOUR} lần/giờ.`,
+        `<i>🔔 Đã <b>bật</b> tự động trả lời DM: "${escapeHtml(s.message)}".\n\n🛡 Cooldown: ${AUTO_REPLY_COOLDOWN_MIN} phút/người, tối đa ${AUTO_REPLY_MAX_PER_HOUR} lần/giờ.</i>`,
         { replyTo: topicId },
       );
       return;
@@ -573,7 +573,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     if (!ctx) return;
     const replyToMsgId = getReplyToMsgId(msg);
     if (!replyToMsgId) {
-      await sendBotPlain(config.telegram.groupId, '⚠️ Hãy reply tin nhắn bạn đã gửi để thu hồi bằng /recall.', { replyTo: ctx.topicId });
+      await sendBotNotice(config.telegram.groupId, '⚠️ Hãy reply tin nhắn bạn đã gửi để thu hồi bằng /recall.', { replyTo: ctx.topicId });
       return;
     }
     const info = sentMsgStore.get(replyToMsgId);
@@ -581,7 +581,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     const msgId = quote?.msgId ?? (info?.msgIds[0] !== undefined ? String(info.msgIds[0]) : '');
     const cliMsgId = quote?.cliMsgId ?? '';
     if (!info || !msgId || !cliMsgId || cliMsgId === '0') {
-      await sendBotPlain(config.telegram.groupId, '❌ Chỉ có thể thu hồi tin nhắn của chính bạn đã xác nhận gửi lên Zalo.', { replyTo: ctx.topicId });
+      await sendBotNotice(config.telegram.groupId, '❌ Chỉ có thể thu hồi tin nhắn của chính bạn đã xác nhận gửi lên Zalo.', { replyTo: ctx.topicId });
       return;
     }
     try {
@@ -593,7 +593,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
         threadType: info.threadType,
       });
     } catch (err) {
-      await sendBotPlain(config.telegram.groupId, `❌ Không thể thu hồi: ${String(err)}`, { replyTo: ctx.topicId });
+      await sendBotNotice(config.telegram.groupId, `❌ Không thể thu hồi: ${String(err)}.`, { replyTo: ctx.topicId });
     }
   });
 
@@ -603,7 +603,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     const topicId = getTopicId(msg);
     const query = getCommandArg(msg);
     if (!query) {
-      await sendBotHtml(config.telegram.groupId, '⚠️ Dùng: <code>/search &lt;tên bạn bè / nhóm / @username / SĐT&gt;</code>', { replyTo: topicId });
+      await sendBotHtml(config.telegram.groupId, '<i>⚠️ Dùng: <code>/search &lt;tên bạn bè / nhóm / @username / SĐT&gt;</code>.</i>', { replyTo: topicId });
       return;
     }
 
@@ -669,7 +669,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     }
 
     if (!directUser && friends.length === 0 && groups.length === 0) {
-      await sendBotPlain(config.telegram.groupId, `🔍 Không tìm thấy kết quả cho "${query}".`, { replyTo: topicId });
+      await sendBotNotice(config.telegram.groupId, `🔍 Không tìm thấy kết quả cho "${query}".`, { replyTo: topicId });
       return;
     }
 
@@ -684,20 +684,20 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     if (msg.chat.id !== config.telegram.groupId) return;
     const topicId = getTopicId(msg);
     if (!state.currentApi) {
-      await sendBotPlain(config.telegram.groupId, '❌ Zalo chưa kết nối.', { replyTo: topicId });
+      await sendBotNotice(config.telegram.groupId, '❌ Zalo chưa kết nối.', { replyTo: topicId });
       return;
     }
     const raw = getCommandArg(msg);
     const [phoneRaw] = raw.split(/\s+/, 1);
     const phone = normalizePhoneSearchQuery(phoneRaw ?? '');
     if (!phone) {
-      await sendBotHtml(config.telegram.groupId, '⚠️ Dùng: <code>/addfriend &lt;SĐT&gt;</code>', { replyTo: topicId });
+      await sendBotHtml(config.telegram.groupId, '<i>⚠️ Dùng: <code>/addfriend &lt;SĐT&gt;</code>.</i>', { replyTo: topicId });
       return;
     }
     try {
       const user = await state.currentApi.findUser(phone);
       if (!user?.uid) {
-        await sendBotPlain(config.telegram.groupId, `❌ Không tìm thấy tài khoản Zalo với SĐT ${phone}.`, { replyTo: topicId });
+        await sendBotNotice(config.telegram.groupId, `❌ Không tìm thấy tài khoản Zalo với SĐT ${phone}.`, { replyTo: topicId });
         return;
       }
       const uid = String(user.uid);
@@ -715,7 +715,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
         },
       );
     } catch (err) {
-      await sendBotPlain(config.telegram.groupId, `❌ Lỗi tìm SĐT: ${String(err)}`, { replyTo: topicId });
+      await sendBotNotice(config.telegram.groupId, `❌ Lỗi tìm SĐT: ${String(err)}.`, { replyTo: topicId });
     }
   });
 
@@ -735,19 +735,19 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     if (msg.chat.id !== config.telegram.groupId) return;
     const topicId = getTopicId(msg);
     if (!state.currentApi) {
-      await sendBotPlain(config.telegram.groupId, '❌ Zalo chưa kết nối.', { replyTo: topicId });
+      await sendBotNotice(config.telegram.groupId, '❌ Zalo chưa kết nối.', { replyTo: topicId });
       return;
     }
     const link = getCommandArg(msg);
     if (!link) {
-      await sendBotHtml(config.telegram.groupId, '⚠️ Dùng: <code>/joingroup &lt;link nhóm Zalo&gt;</code>', { replyTo: topicId });
+      await sendBotHtml(config.telegram.groupId, '<i>⚠️ Dùng: <code>/joingroup &lt;link nhóm Zalo&gt;</code>.</i>', { replyTo: topicId });
       return;
     }
     try {
       const info = await state.currentApi.getGroupLinkInfo({ link });
       const groupId = String(info.groupId ?? '');
       if (!groupId) {
-        await sendBotPlain(config.telegram.groupId, '❌ Không đọc được thông tin link nhóm.', { replyTo: topicId });
+        await sendBotNotice(config.telegram.groupId, '❌ Không đọc được thông tin link nhóm.', { replyTo: topicId });
         return;
       }
       await sendBotHtml(
@@ -763,7 +763,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
         },
       );
     } catch (err) {
-      await sendBotPlain(config.telegram.groupId, `❌ Không thể kiểm tra link nhóm: ${String(err)}`, { replyTo: topicId });
+      await sendBotNotice(config.telegram.groupId, `❌ Không thể kiểm tra link nhóm: ${String(err)}.`, { replyTo: topicId });
     }
   });
 
@@ -773,7 +773,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     if (!ctx) return;
     await sendBotHtml(
       config.telegram.groupId,
-      `⚠️ Xác nhận rời nhóm Zalo <b>${escapeHtml(ctx.entry.name)}</b> và đóng topic này?`,
+      `<i>⚠️ Xác nhận rời nhóm Zalo <b>${escapeHtml(ctx.entry.name)}</b> và đóng topic này?</i>`,
       {
         replyTo: ctx.topicId,
         replyMarkup: BotKeyboard.inline([[
@@ -826,21 +826,21 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     if (msg.chat.id !== config.telegram.groupId) return;
     const topicId = getTopicId(msg);
     if (!state.currentApi) {
-      await sendBotPlain(config.telegram.groupId, '❌ Zalo chưa kết nối.', { replyTo: topicId });
+      await sendBotNotice(config.telegram.groupId, '❌ Zalo chưa kết nối.', { replyTo: topicId });
       return;
     }
     const api = state.currentApi;
-    await sendBotPlain(config.telegram.groupId, '🔄 Đang đồng bộ lại danh sách bạn bè & nhóm từ Zalo...', { replyTo: topicId });
+    await sendBotNotice(config.telegram.groupId, '🔄 Đang đồng bộ lại danh sách bạn bè & nhóm từ Zalo...', { replyTo: topicId });
     try {
       await Promise.all([refreshFriendsCache(api, true), refreshGroupsCache(api, true)]);
 
       await sendBotHtml(
         config.telegram.groupId,
-        `✅ Đã đồng bộ xong: <b>${friendsCache.stats().count}</b> bạn bè, <b>${groupsCache.stats().count}</b> nhóm.`,
+        `<i>✅ Đã đồng bộ xong: <b>${friendsCache.stats().count}</b> bạn bè, <b>${groupsCache.stats().count}</b> nhóm.</i>`,
         { replyTo: topicId },
       );
     } catch (err) {
-      await sendBotPlain(config.telegram.groupId, `❌ Lỗi /seed: ${String(err)}`, { replyTo: topicId });
+      await sendBotNotice(config.telegram.groupId, `❌ Lỗi /seed: ${String(err)}.`, { replyTo: topicId });
     }
   });
 
@@ -854,7 +854,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     console.log(`[Telegram] /update requested by user=${msg.sender.id} chat=${msg.chat.id}`);
     const found = await triggerUpdateCheck(topicId, msg.chat.id);
     if (!found) {
-      await sendBotHtml(msg.chat.id, '✅ Bridge đã ở phiên bản mới nhất.', { replyTo: topicId });
+      await sendBotHtml(msg.chat.id, '<i>✅ Bridge đã ở phiên bản mới nhất.</i>', { replyTo: topicId });
     }
   });
 }

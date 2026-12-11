@@ -36,7 +36,7 @@ import {
   isFromBot,
   refreshPollScore,
   resolveTgMentions,
-  sendBotPlain,
+  sendBotNotice,
   splitLongText,
   type TelegramBridgeState,
 } from './handlerContext.js';
@@ -268,7 +268,7 @@ async function flushMediaGroup(
     }
   } catch (err) {
     console.error('[TG→Zalo] Album flush failed:', err);
-    await sendBotPlain(config.telegram.groupId, `❌ Lỗi gửi album sang Zalo: ${String(err)}`, { replyTo: topicId }).catch(() => undefined);
+    await sendBotNotice(config.telegram.groupId, `❌ Lỗi gửi album sang Zalo: ${String(err)}.`, { replyTo: topicId }).catch(() => undefined);
   } finally {
     for (const p of downloaded) await cleanTemp(p, hasLarge ? '[TG→Zalo]' : undefined);
   }
@@ -285,7 +285,7 @@ async function handleOutboundPoll(
   const poll = msg.media;
   if (!poll || poll.type !== 'poll') return;
   if (threadType !== ThreadType.Group) {
-    await sendBotPlain(config.telegram.groupId, '⚠️ Zalo chỉ hỗ trợ bình chọn trong nhóm.', { replyTo: topicId });
+    await sendBotNotice(config.telegram.groupId, '⚠️ Zalo chỉ hỗ trợ bình chọn trong nhóm.', { replyTo: topicId });
     return;
   }
 
@@ -322,7 +322,7 @@ async function handleOutboundPoll(
     ).catch(() => null);
 
     const botPollMedia = mirrored?.media?.type === 'poll' ? mirrored.media : null;
-    const scoreMsg = await sendBotPlain(
+    const scoreMsg = await sendBotNotice(
       config.telegram.groupId,
       '📊 Đang tải kết quả bình chọn...',
       { replyTo: mirrored?.id ?? msg.id },
@@ -341,7 +341,7 @@ async function handleOutboundPoll(
     pollStore.save(entry);
     await refreshPollScore(entry, api);
   } catch (err) {
-    await sendBotPlain(config.telegram.groupId, `❌ Lỗi tạo bình chọn trên Zalo: ${String(err)}`, { replyTo: topicId }).catch(() => undefined);
+    await sendBotNotice(config.telegram.groupId, `❌ Lỗi tạo bình chọn trên Zalo: ${String(err)}.`, { replyTo: topicId }).catch(() => undefined);
   }
 }
 
@@ -376,7 +376,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
     const api = state.currentApi;
     if (!api) {
       console.warn(`[TG→Zalo] Skip outbound: Zalo API not connected (topic=${topicId})`);
-      await sendBotPlain(config.telegram.groupId, '❌ Zalo chưa kết nối. Dùng /login để đăng nhập.', { replyTo: topicId }).catch(() => undefined);
+      await sendBotNotice(config.telegram.groupId, '❌ Zalo chưa kết nối. Dùng /login để đăng nhập.', { replyTo: topicId }).catch(() => undefined);
       return;
     }
 
@@ -703,7 +703,7 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
         const docSize = await getFileSize(docPath);
         if (docSize === 0) {
           await cleanTemp(docPath, '[TG→Zalo]');
-          await sendBotPlain(config.telegram.groupId, '❌ Tệp rỗng (0 bytes), không thể gửi sang Zalo.', { replyTo: topicId });
+          await sendBotNotice(config.telegram.groupId, '❌ Tệp rỗng (0 bytes), không thể gửi sang Zalo.', { replyTo: topicId });
           return;
         }
         console.log(`[TG→Zalo] ${kind} upload: topic=${topicId} path=${docPath} size=${formatBytes(docSize)}`);
@@ -763,9 +763,9 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
     } catch (err) {
       console.error(`[TG→Zalo] Failed handling ${media?.type ?? 'text'} in topic ${topicId}:`, err);
       const hint = isTransientNetworkError(err) ? ' (lỗi mạng tạm thời)' : '';
-      await sendBotPlain(
+      await sendBotNotice(
         config.telegram.groupId,
-        `❌ Không thể gửi sang Zalo${hint}: ${String(err)}`,
+        `❌ Không thể gửi sang Zalo${hint}: ${String(err)}.`,
         { replyTo: topicId },
       ).catch(() => undefined);
     }

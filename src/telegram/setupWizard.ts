@@ -204,7 +204,7 @@ export function registerSetupWizardCallbacks(dp: Dispatcher): void {
     if (data === 'setup:cancel') {
       _sessions.delete(session.userId);
       await upd.answer({ text: 'Đã huỷ.' }).catch(() => undefined);
-      await sendWizardMessage(session.threadId, '❌ Đã huỷ cấu hình.').catch(() => undefined);
+      await sendWizardMessage(session.threadId, '<i>❌ Đã huỷ cấu hình.</i>').catch(() => undefined);
       return;
     }
 

@@ -105,7 +105,6 @@ export function registerReactions(dp: Dispatcher, state: TelegramBridgeState): v
           cliMsgId: targetCliMsgId,
           zaloId: sent.zaloId,
           threadType: sent.threadType,
-          noticeHtml: '<i>🗑 Bạn đã thu hồi tin nhắn này trên Zalo.</i>',
         });
         return;
       } catch (err) {

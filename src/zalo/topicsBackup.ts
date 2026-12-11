@@ -213,7 +213,7 @@ export async function initTopicsBackupAndRestore(
 
   try {
     await tgQueue(() =>
-      sendHtmlText(client, config.telegram.groupId, 'Không có sẵn dữ liệu topics.json trong thư mục cài đặt.'),
+      sendHtmlText(client, config.telegram.groupId, '<i>📭 Không có sẵn dữ liệu topics.json trong thư mục cài đặt.</i>'),
     );
   } catch (err) {
     console.warn('[TopicsBackup] Không gửi được thông báo thiếu topics.json:', err);
@@ -251,7 +251,7 @@ export async function initTopicsBackupAndRestore(
     sendHtmlText(
       client,
       config.telegram.groupId,
-      `Đã tìm thấy dữ liệu topics.json được sao lưu cho tài khoản Zalo ${escapeHtml(phoneLabel)}. Bạn có muốn khôi phục nó không?`,
+      `<i>💾 Đã tìm thấy dữ liệu topics.json được sao lưu cho tài khoản Zalo ${escapeHtml(phoneLabel)}. Bạn có muốn khôi phục nó không?</i>`,
       {
         replyMarkup: BotKeyboard.inline([[
           BotKeyboard.callback('Đồng ý', `topics_restore:accept:${restoreId}`),
@@ -281,7 +281,7 @@ export function registerTopicsBackupCallbacks(dp: Dispatcher): void {
 
     if (action === 'cancel') {
       await upd.answer({ text: 'Đã hủy khôi phục.' }).catch(() => undefined);
-      await upd.editMessage({ text: 'Hủy khôi phục topics.json' }).catch(() => undefined);
+      await upd.editMessage({ text: toMtcuteHtml('<i>❌ Hủy khôi phục topics.json.</i>') }).catch(() => undefined);
       return;
     }
 
@@ -289,7 +289,7 @@ export function registerTopicsBackupCallbacks(dp: Dispatcher): void {
       const ok = store.restoreFromJson(pending.rawJson);
       if (!ok) {
         await upd.answer({ text: '❌ Dữ liệu JSON không hợp lệ.', alert: true }).catch(() => undefined);
-        await upd.editMessage({ text: '❌ Khôi phục thất bại: dữ liệu topics.json không hợp lệ.' }).catch(() => undefined);
+        await upd.editMessage({ text: toMtcuteHtml('<i>❌ Khôi phục thất bại: dữ liệu topics.json không hợp lệ.</i>') }).catch(() => undefined);
         return;
       }
 
@@ -300,7 +300,7 @@ export function registerTopicsBackupCallbacks(dp: Dispatcher): void {
       });
 
       await upd.answer({ text: 'Đã khôi phục thành công!' }).catch(() => undefined);
-      await upd.editMessage({ text: 'Đã khôi phục file topics.json thành công!' }).catch(() => undefined);
+      await upd.editMessage({ text: toMtcuteHtml('<i>✅ Đã khôi phục file topics.json thành công.</i>') }).catch(() => undefined);
       pending.onRestored?.();
     }
   });

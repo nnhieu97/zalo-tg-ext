@@ -28,7 +28,7 @@ import {
   doLockPoll,
   hasRestartSupervisor,
   sendBotHtml,
-  sendBotPlain,
+  sendBotNotice,
   type TelegramBridgeState,
 } from './handlerContext.js';
 
@@ -61,7 +61,7 @@ async function openOrCreateTopicCallback(
 
     if (topicId !== undefined) {
       try {
-        await sendBotHtml(config.telegram.groupId, '💬 Topic đang hoạt động. Nhấn để xem.', {
+        await sendBotHtml(config.telegram.groupId, '<i>💬 Topic đang hoạt động. Nhấn để xem.</i>', {
           replyTo: topicId,
           replyMarkup: BotKeyboard.inline([[BotKeyboard.url('Mở topic ↗', buildTopicUrl(topicId))]]),
         });
@@ -80,8 +80,8 @@ async function openOrCreateTopicCallback(
       await sendBotHtml(
         config.telegram.groupId,
         threadType === ThreadType.Group
-          ? `✅ Đã tạo topic cho nhóm <b>${escapeHtml(fallbackName)}</b>.\nTin nhắn từ nhóm sẽ xuất hiện tại đây.`
-          : `✅ Đã tạo topic cho <b>${escapeHtml(fallbackName)}</b>.\nNhắn tin tại đây để chat với họ qua Zalo.`,
+          ? `<i>✅ Đã tạo topic cho nhóm <b>${escapeHtml(fallbackName)}</b>. Tin nhắn từ nhóm sẽ xuất hiện tại đây.</i>`
+          : `<i>✅ Đã tạo topic cho <b>${escapeHtml(fallbackName)}</b>. Nhắn tin tại đây để chat với họ qua Zalo.</i>`,
         { replyTo: topicId },
       ).catch(() => undefined);
     }
@@ -128,7 +128,7 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
     }
     if (action === 'cancel') {
       await upd.answer({ text: 'Đã huỷ.' });
-      await upd.editMessage({ text: '❌ Đã huỷ khởi động lại.' }).catch(() => undefined);
+      await upd.editMessage({ text: toMtcuteHtml('<i>❌ Đã huỷ khởi động lại.</i>') }).catch(() => undefined);
       return;
     }
     if (action === 'confirm') {
@@ -137,7 +137,7 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
         return;
       }
       await upd.answer({ text: 'Đang khởi động lại…' });
-      await upd.editMessage({ text: '🔄 Bridge đang khởi động lại…' }).catch(() => undefined);
+      await upd.editMessage({ text: toMtcuteHtml('<i>🔄 Bridge đang khởi động lại…</i>') }).catch(() => undefined);
       setTimeout(() => { void requestShutdown('Restart requested from Telegram', 43); }, 500);
     }
   });
@@ -164,7 +164,7 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
 
     const cbMsg = await upd.getMessage().catch(() => null);
     const threadId = cbMsg?.isTopicMessage ? (cbMsg.replyToMessage?.threadId ?? undefined) : undefined;
-    await sendBotPlain(
+    await sendBotNotice(
       upd.chat.id,
       '🛑 Đã dừng phiên đăng nhập. Bạn có thể chạy phiên mới ngay.',
       { replyTo: threadId },
@@ -194,7 +194,7 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
     const data = upd.dataStr ?? '';
     if (data === 'lg:cancel') {
       await upd.answer({ text: '❌ Đã huỷ' });
-      await upd.editMessage({ text: '❌ Đã huỷ rời nhóm.' }).catch(() => undefined);
+      await upd.editMessage({ text: toMtcuteHtml('<i>❌ Đã huỷ rời nhóm.</i>') }).catch(() => undefined);
       return;
     }
     const topicId = Number(data.slice(3));
@@ -214,7 +214,7 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
       }).catch(() => undefined);
       await upd.answer({ text: '✅ Đã rời nhóm' });
       await upd.editMessage({
-        text: toMtcuteHtml(`🚪 Đã rời nhóm <b>${escapeHtml(entry.name)}</b>.`),
+        text: toMtcuteHtml(`<i>🚪 Đã rời nhóm <b>${escapeHtml(entry.name)}</b>.</i>`),
       }).catch(() => undefined);
     } catch (err) {
       await upd.answer({ text: `❌ Lỗi rời nhóm: ${String(err)}`, alert: true }).catch(() => undefined);
@@ -252,7 +252,7 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
       const name = userCache.getName(uid) || uid;
       await upd.answer({ text: '✅ Đã gửi lời mời kết bạn!' });
       await upd.editMessage({
-        text: toMtcuteHtml(`✅ Đã gửi lời mời kết bạn tới <b>${escapeHtml(name)}</b> (<code>${escapeHtml(uid)}</code>).`),
+        text: toMtcuteHtml(`<i>✅ Đã gửi lời mời kết bạn tới <b>${escapeHtml(name)}</b> (<code>${escapeHtml(uid)}</code>).</i>`),
       }).catch(() => undefined);
     } catch (err) {
       await upd.answer({ text: `❌ Lỗi: ${String(err)}`, alert: true }).catch(() => undefined);
@@ -322,7 +322,7 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
       await api.joinGroupInviteBox(groupId);
       await upd.answer({ text: '✅ Đã tham gia nhóm!' });
       await upd.editMessage({
-        text: toMtcuteHtml(`✅ Đã tham gia nhóm <code>${escapeHtml(groupId)}</code>.`),
+        text: toMtcuteHtml(`<i>✅ Đã tham gia nhóm <code>${escapeHtml(groupId)}</code>.</i>`),
       }).catch(() => undefined);
     } catch (err) {
       await upd.answer({ text: `❌ Lỗi tham gia nhóm: ${String(err)}`, alert: true }).catch(() => undefined);
@@ -346,8 +346,8 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
         isApprove: action === 'approve',
       }, groupId);
       const statusText = action === 'approve'
-        ? `✅ Đã duyệt <b>${escapeHtml(name)}</b> (<code>${escapeHtml(uid)}</code>) vào nhóm.`
-        : `❌ Đã từ chối yêu cầu vào nhóm của <b>${escapeHtml(name)}</b> (<code>${escapeHtml(uid)}</code>).`;
+        ? `<i>✅ Đã duyệt <b>${escapeHtml(name)}</b> (<code>${escapeHtml(uid)}</code>) vào nhóm.</i>`
+        : `<i>❌ Đã từ chối yêu cầu vào nhóm của <b>${escapeHtml(name)}</b> (<code>${escapeHtml(uid)}</code>).</i>`;
       await upd.answer({ text: action === 'approve' ? '✅ Đã duyệt thành viên.' : '❌ Đã từ chối.' });
       await upd.editMessage({ text: toMtcuteHtml(statusText) }).catch(() => undefined);
     } catch (err) {

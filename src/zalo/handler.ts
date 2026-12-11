@@ -2200,14 +2200,14 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
               JSON.stringify(item),
             );
             await sendBotText(
-              `<i>🗑 Admin <b>${escapeHtml(delActorName)}</b> đã xoá một tin nhắn (chưa được bridge) trên Zalo</i>`,
+              `<i>🗑 Admin <b>${escapeHtml(delActorName)}</b> đã xoá một tin nhắn (chưa được bridge) trên Zalo.</i>`,
               { threadId: topicId, silent },
             );
             continue;
           }
 
           await sendBotText(
-            `<i>🗑 Tin nhắn này đã bị <b>${escapeHtml(delActorName)}</b> (admin) xoá trên Zalo</i>`,
+            `<i>🗑 Tin nhắn này đã bị <b>${escapeHtml(delActorName)}</b> (admin) xoá trên Zalo.</i>`,
             { threadId: topicId, replyTo: tgMsgId, silent },
           );
           console.log(`[ZaloHandler] chat.delete: notified TG msg ${tgMsgId} deleted by ${delActorName} (${delActorUid})`);
@@ -2335,7 +2335,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       try {
         // Reply to the original forwarded TG message to notify it was recalled on Zalo
         await sendBotText(
-          `<i>🗑 Tin nhắn này đã bị thu hồi trên Zalo</i>`,
+          `<i>🗑 Tin nhắn này đã bị thu hồi trên Zalo.</i>`,
           { threadId: topicId, replyTo: tgMsgId },
         );
         console.log(`[ZaloHandler] Undo: notified recall for TG msg ${tgMsgId} (zaloMsgId=${zaloMsgId})`);
@@ -2756,13 +2756,13 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
 
       let notifText = '';
       if (type === 'join') {
-        notifText = `➕ <b>${escapeHtml(names)}</b> đã tham gia nhóm`;
+        notifText = `➕ <b>${escapeHtml(names)}</b> đã tham gia nhóm.`;
       } else if (type === 'leave') {
-        notifText = `➖ <b>${escapeHtml(names)}</b> đã rời nhóm`;
+        notifText = `➖ <b>${escapeHtml(names)}</b> đã rời nhóm.`;
       } else if (type === 'remove_member') {
-        notifText = `🚫 <b>${escapeHtml(names)}</b> đã bị xóa khỏi nhóm`;
+        notifText = `🚫 <b>${escapeHtml(names)}</b> đã bị xóa khỏi nhóm.`;
       } else if (type === 'block_member') {
-        notifText = `🔒 <b>${escapeHtml(names)}</b> đã bị chặn khỏi nhóm`;
+        notifText = `🔒 <b>${escapeHtml(names)}</b> đã bị chặn khỏi nhóm.`;
       }
 
       if (!notifText) return;

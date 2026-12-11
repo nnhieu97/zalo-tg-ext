@@ -32,9 +32,10 @@ let _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let _activeZaloApi: Awaited<ReturnType<typeof getZaloApi>> | null = null;
 let _bridgeReadyAnnounced = false;
 
-/** Best-effort notification to the bridge Telegram supergroup. */
+/** Best-effort italic notification to the bridge Telegram supergroup. */
 function notifyBridgeGroup(htmlText: string): void {
-  void sendHtmlText(getBotClient(), config.telegram.groupId, htmlText).catch(() => undefined);
+  const formatted = /^\s*<i>[\s\S]*<\/i>\s*$/i.test(htmlText) ? htmlText : `<i>${htmlText}</i>`;
+  void sendHtmlText(getBotClient(), config.telegram.groupId, formatted).catch(() => undefined);
 }
 
 // ── Boot Zalo (also used when /login swaps in a fresh API) ───────────────────

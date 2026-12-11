@@ -74,3 +74,20 @@ test('buildStickerInputMedia builds native WebP and WebM sticker TL payloads', a
     );
   }
 });
+
+test('formatBotNoticeHtml escapes HTML, ensures trailing punctuation, and wraps in italics', async () => {
+  const { formatBotNoticeHtml } = await import('../src/telegram/handlerContext.js');
+  assert.equal(
+    formatBotNoticeHtml('❌ Lỗi <test>'),
+    '<i>❌ Lỗi &lt;test&gt;.</i>',
+  );
+  assert.equal(
+    formatBotNoticeHtml('✅ Đã hoàn tất.'),
+    '<i>✅ Đã hoàn tất.</i>',
+  );
+  assert.equal(
+    formatBotNoticeHtml('⏳ Đang xử lý...'),
+    '<i>⏳ Đang xử lý...</i>',
+  );
+  assert.equal(formatBotNoticeHtml('   '), '');
+});

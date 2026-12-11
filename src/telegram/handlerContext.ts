@@ -108,8 +108,19 @@ export async function sendBotHtml(
   );
 }
 
-/** Send a plain text message via the mtcute bot client queued through tgQueue. */
-export async function sendBotPlain(
+/**
+ * Format a plain system notification as an italic HTML notice with a trailing period
+ * so bot messages are visually distinct from bridged user messages.
+ */
+export function formatBotNoticeHtml(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  const withPunctuation = /[.!?…]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+  return `<i>${escapeHtml(withPunctuation)}</i>`;
+}
+
+/** Send an italic system notification via the mtcute bot client queued through tgQueue. */
+export async function sendBotNotice(
   chatId: number,
   text: string,
   opts?: {
@@ -119,13 +130,7 @@ export async function sendBotPlain(
       : never;
   },
 ) {
-  const client = getBotClient();
-  return tgQueue(() =>
-    client.sendText(chatId, text, {
-      ...(opts?.replyTo ? { replyTo: opts.replyTo } : {}),
-      ...(opts?.replyMarkup ? { replyMarkup: opts.replyMarkup } : {}),
-    }),
-  );
+  return sendBotHtml(chatId, formatBotNoticeHtml(text), opts);
 }
 
 /** Verify Telegram group admin permission; reply with error notice if denied. */
@@ -133,7 +138,7 @@ export async function requireTelegramOperator(msg: MessageContext, action: strin
   const userId = msg.sender.id;
   if (userId && await isTelegramGroupAdmin(userId, getBotClient())) return true;
   const topicId = getTopicId(msg);
-  await sendBotPlain(
+  await sendBotNotice(
     msg.chat.id,
     `⛔ Chỉ admin Telegram mới có thể ${action}.`,
     { replyTo: topicId },
@@ -358,7 +363,7 @@ export async function recallSentMessage(
     cliMsgId,
     zaloId,
     threadType,
-    noticeHtml = '<i>🗑 Bạn đã thu hồi tin nhắn này trên Zalo</i>',
+    noticeHtml = '<i>🗑 Bạn đã thu hồi tin nhắn này trên Zalo.</i>',
   } = params;
 
   await withZaloRetry(

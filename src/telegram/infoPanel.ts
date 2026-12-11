@@ -24,7 +24,7 @@ import { downloadTelegramMediaToTemp, sendPhotoFile, uploadLocalFile } from './m
 import {
   getTopicId,
   sendBotHtml,
-  sendBotPlain,
+  sendBotNotice,
   buildTopicUrl,
   type TelegramBridgeState,
 } from './handlerContext.js';
@@ -798,10 +798,10 @@ export async function consumeInfoAvatarUpload(
         ...(mainView ? { replyMarkup: mainView.replyMarkup } : {}),
       }),
     );
-    await sendBotPlain(config.telegram.groupId, '✅ Đã cập nhật ảnh đại diện nhóm trên Zalo.', { replyTo: msg.id }).catch(() => undefined);
+    await sendBotNotice(config.telegram.groupId, '✅ Đã cập nhật ảnh đại diện nhóm trên Zalo.', { replyTo: msg.id }).catch(() => undefined);
   } catch (err) {
     console.error('[InfoPanel] Failed to change group avatar:', err);
-    await sendBotPlain(config.telegram.groupId, `❌ Không thể đổi ảnh đại diện nhóm: ${String(err)}`, { replyTo: topicId }).catch(() => undefined);
+    await sendBotNotice(config.telegram.groupId, `❌ Không thể đổi ảnh đại diện nhóm: ${String(err)}.`, { replyTo: topicId }).catch(() => undefined);
     await restoreGroupMainView(api, topicId, session.groupId, session.infoMsgId, entry?.name || session.groupId);
   } finally {
     if (localPath) await cleanTemp(localPath).catch(() => undefined);
@@ -843,7 +843,7 @@ export function registerInfoCommand(
 
     const g = await fetchGroupDetails(api, entry.zaloId, entry.name);
     if (!g) {
-      await sendBotPlain(config.telegram.groupId, '❌ Không lấy được thông tin nhóm từ Zalo.', { replyTo: topicId });
+      await sendBotNotice(config.telegram.groupId, '❌ Không lấy được thông tin nhóm từ Zalo.', { replyTo: topicId });
       return;
     }
 
@@ -933,7 +933,7 @@ export function registerInfoCallbacks(
           try {
             await sendPhotoFile(getBotClient(), config.telegram.groupId, localPath, {
               threadId: topicId,
-              caption: `📱 QR danh thiếp của <b>${escapeHtml(d.contactName)}</b>`,
+              caption: `<i>📱 QR danh thiếp của <b>${escapeHtml(d.contactName)}</b>.</i>`,
             });
           } finally {
             await cleanTemp(localPath).catch(() => undefined);
@@ -1032,9 +1032,9 @@ export function registerInfoCallbacks(
             return;
           }
           await upd.answer({ text: '✅ Đã xóa trò chuyện trên Zalo.' });
-          await sendBotPlain(
+          await sendBotNotice(
             config.telegram.groupId,
-            `Đã xóa thành công cuộc trò chuyện với ${d.contactName} trên Zalo.`,
+            `🗑 Đã xóa thành công cuộc trò chuyện với ${d.contactName} trên Zalo.`,
             { replyTo: topicId },
           );
           await editSelf(buildUserMainView(topicId, d));
@@ -1059,9 +1059,9 @@ export function registerInfoCallbacks(
           await withZaloRetry(() => api.removeFriend(d.uid), 'removeFriend');
           friendsCache.remove(d.uid);
           await upd.answer({ text: '✅ Đã xóa bạn trên Zalo.' });
-          await sendBotPlain(
+          await sendBotNotice(
             config.telegram.groupId,
-            `Đã xóa ${d.contactName} khỏi danh bạ trên Zalo.`,
+            `🗑 Đã xóa ${d.contactName} khỏi danh bạ trên Zalo.`,
             { replyTo: topicId },
           );
           const refreshed = await fetchUserDetails(api, d.uid, d.contactName);
