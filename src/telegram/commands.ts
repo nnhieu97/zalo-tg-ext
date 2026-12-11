@@ -733,25 +733,6 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     });
   });
 
-  // /addgroup [tên nhóm]
-  dp.onNewMessage(filters.command('addgroup'), async (msg) => {
-    if (msg.chat.id !== config.telegram.groupId) return;
-    const topicId = getTopicId(msg);
-    const query = getCommandArg(msg);
-    if (state.currentApi) await refreshGroupsCache(state.currentApi);
-    const groups = groupsCache.search(query, 12);
-    if (groups.length === 0) {
-      await sendBotPlain(config.telegram.groupId, '📭 Không có nhóm nào khớp (hãy chạy /seed nếu danh sách nhóm trống).', { replyTo: topicId });
-      return;
-    }
-    const rows = groups.map((g) => [BotKeyboard.callback(`👥 ${g.name.slice(0, 30)}`, `sg:${g.groupId}`)]);
-    await sendBotHtml(
-      config.telegram.groupId,
-      `👥 <b>Chọn nhóm để mở topic (${groups.length}):</b>`,
-      { replyTo: topicId, replyMarkup: BotKeyboard.inline(rows) },
-    );
-  });
-
   // /addfriend <SĐT>
   dp.onNewMessage(filters.command('addfriend'), async (msg) => {
     if (msg.chat.id !== config.telegram.groupId) return;

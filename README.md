@@ -154,7 +154,6 @@ After the bot starts, send `/login` in the Telegram group or in a private chat w
 | `/loginweb` | Alias for the Web QR login flow. |
 | `/loginapp` | Login through the PC App API QR flow. |
 | `/search` | Search Zalo friends or groups and create/open topics. |
-| `/addgroup` | Create topics for Zalo groups that do not have a topic yet. |
 | `/group_info` | Show information for the mapped Zalo group in the current topic. |
 | `/group_infoall` | Show the full group-member view when available. |
 | `/history` | Load recent Zalo group history into the current topic. |

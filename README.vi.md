@@ -153,7 +153,6 @@ Sau khi bot chạy, gửi `/login` trong group Telegram hoặc nhắn riêng v�
 | `/loginweb` | Alias của luồng đăng nhập Web QR. |
 | `/loginapp` | Đăng nhập qua PC App API QR. |
 | `/search` | Tìm bạn bè/nhóm Zalo và tạo/mở topic. |
-| `/addgroup` | Tạo topic cho các nhóm Zalo chưa có topic. |
 | `/group_info` | Xem thông tin nhóm Zalo đang map với topic hiện tại. |
 | `/group_infoall` | Xem danh sách thành viên đầy đủ khi API hỗ trợ. |
 | `/history` | Nạp lịch sử nhóm Zalo gần đây vào topic hiện tại. |
