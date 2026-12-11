@@ -20,8 +20,6 @@ import { replayHistoryMessages, requestGroupHistory, resetMemberCacheLoaded } fr
 import { triggerQRLogin } from '../zalo/client.js';
 import { triggerAppLogin } from '../zalo/loginApp.js';
 import {
-  appGetGroupInfo,
-  appGetGroupMembersInfo,
   appGetReceivedFriendRequests,
   appGetSentFriendRequests,
   invalidateAppSession,
@@ -31,6 +29,7 @@ import { withZaloRetry } from '../utils/zaloRetry.js';
 import { tgQueue } from '../utils/tgQueue.js';
 import { triggerUpdateCheck } from '../updater.js';
 import { startSetupWizard, hasActiveSetup } from './setupWizard.js';
+import { registerInfoCommand } from './infoPanel.js';
 import { getBotClient, isTelegramGroupAdmin } from './botClient.js';
 import { uploadLocalFile } from './mediaSender.js';
 import { getUserSelfId } from './userClient.js';
@@ -154,7 +153,7 @@ function getCommandArg(msg: MessageContext): string {
 let _friendsSync: Promise<void> | null = null;
 let _groupsSync: Promise<void> | null = null;
 
-async function refreshFriendsCache(api: ZaloAPI, force = false): Promise<void> {
+export async function refreshFriendsCache(api: ZaloAPI, force = false): Promise<void> {
   if (!force && friendsCache.isFresh()) return;
   if (_friendsSync) return _friendsSync;
   _friendsSync = (async () => {
@@ -172,7 +171,7 @@ async function refreshFriendsCache(api: ZaloAPI, force = false): Promise<void> {
   return _friendsSync;
 }
 
-async function refreshGroupsCache(api: ZaloAPI, force = false): Promise<void> {
+export async function refreshGroupsCache(api: ZaloAPI, force = false): Promise<void> {
   if (!force && groupsCache.isFresh()) return;
   if (_groupsSync) return _groupsSync;
   _groupsSync = (async () => {
@@ -498,64 +497,11 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     );
   });
 
-  // /group_info & /group_infoall
-  dp.onNewMessage(filters.command(['group_info', 'group_infoall']), async (msg) => {
-    const ctx = await requireMappedTopic(msg, state, { groupOnly: true });
-    if (!ctx) return;
-    const includeMembers = msg.command[0]?.toLowerCase() === 'group_infoall';
-    const { topicId, entry, api } = ctx;
-    const groupId = entry.zaloId;
-
-    const appData = await appGetGroupInfo(groupId).catch(() => null);
-    const webInfo = (!appData || includeMembers)
-      ? await api.getGroupInfo(groupId).catch(() => null) as { gridInfoMap?: Record<string, any> } | null
-      : null;
-    const webData = webInfo?.gridInfoMap?.[groupId] ?? null;
-
-    if (!appData && !webData) {
-      await sendBotPlain(config.telegram.groupId, '❌ Không lấy được thông tin nhóm từ Zalo.', { replyTo: topicId });
-      return;
-    }
-
-    const rawMemList = appData?.memVerList ?? webData?.memVerList ?? [];
-    const memberIds: string[] = Array.isArray(rawMemList) && rawMemList.length > 0
-      ? rawMemList.map((m: string) => String(m).split('_')[0])
-      : Array.isArray(webData?.memberIds)
-        ? (webData.memberIds as unknown[]).map(String)
-        : [];
-    const adminIds = new Set<string>(Array.isArray(webData?.adminIds) ? (webData.adminIds as unknown[]).map(String) : []);
-    const creatorId = webData?.creatorId ? String(webData.creatorId) : '';
-    const groupName = appData?.name || webData?.name || entry.name;
-    const totalMember = appData?.totalMember ?? webData?.totalMember ?? memberIds.length;
-
-    const lines = [
-      `👥 <b>${escapeHtml(groupName)}</b>`,
-      `• Zalo ID: <code>${escapeHtml(groupId)}</code>`,
-      `• Thành viên: <b>${totalMember}</b>`,
-    ];
-    if (creatorId) {
-      lines.push(`• Trưởng nhóm: <b>${escapeHtml(userCache.getName(creatorId) || creatorId)}</b> (<code>${escapeHtml(creatorId)}</code>)`);
-    }
-    if (adminIds.size > 0) {
-      const admins = [...adminIds].map((id) => escapeHtml(userCache.getName(id) || id));
-      lines.push(`• Phó nhóm: ${admins.join(', ')}`);
-    }
-    if (webData?.desc) {
-      lines.push(`• Mô tả: ${escapeHtml(String(webData.desc))}`);
-    }
-
-    if (includeMembers && memberIds.length > 0) {
-      const appNames = await appGetGroupMembersInfo(memberIds).catch(() => null);
-      lines.push('', `📋 <b>Danh sách thành viên (${memberIds.length}):</b>`);
-      for (const uid of memberIds) {
-        const name = appNames?.get(uid) || userCache.getNameInGroup(uid, groupId) || userCache.getName(uid) || uid;
-        if (name !== uid) userCache.saveForGroup(uid, name, groupId);
-        const role = uid === creatorId ? ' 👑' : adminIds.has(uid) ? ' ⭐' : '';
-        lines.push(`• ${escapeHtml(name)}${role} (<code>${escapeHtml(uid)}</code>)`);
-      }
-    }
-
-    await sendLongHtml(config.telegram.groupId, lines.join('\n'), topicId);
+  // /info (unified info & management panel for DM and Group topics)
+  registerInfoCommand(dp, state, {
+    requireMappedTopic,
+    refreshFriendsCache,
+    refreshGroupsCache,
   });
 
   // /history [count]
@@ -910,28 +856,5 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     if (!found) {
       await sendBotHtml(msg.chat.id, '✅ Bridge đã ở phiên bản mới nhất.', { replyTo: topicId });
     }
-  });
-
-  // /admin
-  dp.onNewMessage(filters.command('admin'), async (msg) => {
-    const ctx = await requireMappedTopic(msg, state, { groupOnly: true });
-    if (!ctx) return;
-    const groupId = ctx.entry.zaloId;
-    await sendBotHtml(
-      config.telegram.groupId,
-      `🛡 <b>Quản trị nhóm:</b> ${escapeHtml(ctx.entry.name)}`,
-      {
-        replyTo: ctx.topicId,
-        replyMarkup: BotKeyboard.inline([
-          [BotKeyboard.callback('👥 Quản lý thành viên', `admin:members:${groupId}:0`)],
-          [BotKeyboard.callback('📥 Thành viên chờ duyệt', `admin:pending:${groupId}`)],
-          [
-            BotKeyboard.callback('🔗 Bật link mời', `admin:link_on:${groupId}`),
-            BotKeyboard.callback('🚫 Tắt link mời', `admin:link_off:${groupId}`),
-          ],
-          [BotKeyboard.callback('❌ Đóng menu', 'admin:close')],
-        ]),
-      },
-    );
   });
 }

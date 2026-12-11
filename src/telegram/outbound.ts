@@ -26,6 +26,7 @@ import {
 import { isTransientNetworkError, withZaloRetry } from '../utils/zaloRetry.js';
 import { getBotClient } from './botClient.js';
 import { consumeSetupTextAndAdvance } from './setupWizard.js';
+import { consumeInfoAvatarUpload } from './infoPanel.js';
 import { downloadTelegramMediaToTemp, sendPollMedia } from './mediaSender.js';
 import {
   buildReplyAutoMention,
@@ -358,6 +359,9 @@ export function registerOutboundHandler(dp: Dispatcher, state: TelegramBridgeSta
 
     if (isFromBot(msg)) return;
     if (msg.text?.startsWith('/')) return;
+
+    // Intercept pending /info 2-minute group avatar upload before forwarding to Zalo
+    if (msg.media && await consumeInfoAvatarUpload(msg, state)) return;
 
     const topicId = getTopicId(msg);
     if (!topicId) return;

@@ -153,8 +153,7 @@ Sau khi bot chạy, gửi `/login` trong group Telegram hoặc nhắn riêng v�
 | `/loginweb` | Alias của luồng đăng nhập Web QR. |
 | `/loginapp` | Đăng nhập qua PC App API QR. |
 | `/search` | Tìm bạn bè/nhóm Zalo và tạo/mở topic. |
-| `/group_info` | Xem thông tin nhóm Zalo đang map với topic hiện tại. |
-| `/group_infoall` | Xem danh sách thành viên đầy đủ khi API hỗ trợ. |
+| `/info` | Xem ảnh đại diện, thông tin chi tiết và menu quản lý tương tác cho cuộc trò chuyện ở topic hiện tại. |
 | `/history` | Nạp lịch sử nhóm Zalo gần đây vào topic hiện tại. |
 | `/addfriend` | Tìm và gửi lời mời kết bạn bằng số điện thoại. |
 | `/friendrequests` | Duyệt lời mời kết bạn và lời mời nhóm. |
@@ -163,7 +162,6 @@ Sau khi bot chạy, gửi `/login` trong group Telegram hoặc nhắn riêng v�
 | `/topic` | Liệt kê, xem, xoá hoặc quản lý mapping topic. |
 | `/autoreply` | Cấu hình tự trả lời DM. |
 | `/recall` | Thu hồi tin Zalo bằng cách reply tin đã bridge trên Telegram. |
-| `/admin` | Công cụ diagnostic/cache/admin. |
 | `/status` | Xem tình trạng bridge và số lượng mapping. |
 | `/restart` | Yêu cầu restart nếu đang chạy dưới supervisor. |
 | `/update` | Kiểm tra bản cập nhật. |

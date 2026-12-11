@@ -12,12 +12,17 @@ import {
 } from '../store.js';
 import { cancelActiveQRLogin } from '../zalo/client.js';
 import { cancelActiveAppLogin } from '../zalo/loginApp.js';
-import { appGetGroupInfo, appGetGroupMembersInfo } from '../zalo/appApi.js';
 import { escapeHtml } from '../utils/format.js';
 import { requestShutdown } from '../lifecycle.js';
 import { getBotClient, isTelegramGroupAdmin } from './botClient.js';
 import { toMtcuteHtml } from './html.js';
-import { getActiveLoginSession, getFriendRequestsMessage } from './commands.js';
+import {
+  getActiveLoginSession,
+  getFriendRequestsMessage,
+  refreshFriendsCache,
+  refreshGroupsCache,
+} from './commands.js';
+import { registerInfoCallbacks } from './infoPanel.js';
 import {
   buildTopicUrl,
   doLockPoll,
@@ -26,8 +31,6 @@ import {
   sendBotPlain,
   type TelegramBridgeState,
 } from './handlerContext.js';
-
-const ADMIN_MEMBERS_PAGE_SIZE = 10;
 
 /** Create a topic on Telegram and save its mapping in `store`. */
 async function createMappedTopic(
@@ -112,61 +115,6 @@ async function requireApi(upd: CallbackQueryContext, state: TelegramBridgeState)
   if (state.currentApi) return state.currentApi;
   await upd.answer({ text: '❌ Zalo chưa kết nối.' }).catch(() => undefined);
   return null;
-}
-
-/** Render paginated group members selector for /admin. */
-async function renderAdminMembers(
-  upd: CallbackQueryContext,
-  api: ZaloAPI,
-  groupId: string,
-  page: number,
-): Promise<void> {
-  const [appData, webInfo] = await Promise.all([
-    appGetGroupInfo(groupId).catch(() => null),
-    api.getGroupInfo(groupId).catch(() => null) as Promise<{ gridInfoMap?: Record<string, any> } | null>,
-  ]);
-  const webData = webInfo?.gridInfoMap?.[groupId] ?? null;
-
-  if (!appData && !webData) {
-    await upd.answer({ text: '❌ Không lấy được danh sách thành viên.', alert: true });
-    return;
-  }
-
-  const rawMemList = appData?.memVerList ?? webData?.memVerList ?? [];
-  const memberIds: string[] = Array.isArray(rawMemList) && rawMemList.length > 0
-    ? rawMemList.map((m: string) => String(m).split('_')[0])
-    : Array.isArray(webData?.memberIds)
-      ? (webData.memberIds as unknown[]).map(String)
-      : [];
-
-  const totalPages = Math.max(1, Math.ceil(memberIds.length / ADMIN_MEMBERS_PAGE_SIZE));
-  const safePage = Math.max(0, Math.min(page, totalPages - 1));
-  const slice = memberIds.slice(safePage * ADMIN_MEMBERS_PAGE_SIZE, (safePage + 1) * ADMIN_MEMBERS_PAGE_SIZE);
-  const appNames = await appGetGroupMembersInfo(slice).catch(() => null);
-  const adminIds = new Set<string>(Array.isArray(webData?.adminIds) ? (webData.adminIds as unknown[]).map(String) : []);
-  const creatorId = webData?.creatorId ? String(webData.creatorId) : '';
-
-  const rows: ReturnType<typeof BotKeyboard.callback>[][] = slice.map((uid) => {
-    const name = appNames?.get(uid) || userCache.getNameInGroup(uid, groupId) || userCache.getName(uid) || uid;
-    if (name !== uid) userCache.saveForGroup(uid, name, groupId);
-    const badge = uid === creatorId ? '👑 ' : adminIds.has(uid) ? '⭐ ' : '';
-    return [BotKeyboard.callback(`${badge}${name.slice(0, 28)}`, `gm:select:${groupId}:${uid}`)];
-  });
-
-  if (totalPages > 1) {
-    const nav: ReturnType<typeof BotKeyboard.callback>[] = [];
-    if (safePage > 0) nav.push(BotKeyboard.callback('⬅️ Trước', `admin:members:${groupId}:${safePage - 1}`));
-    nav.push(BotKeyboard.callback(`${safePage + 1}/${totalPages}`, `admin:members:${groupId}:${safePage}`));
-    if (safePage + 1 < totalPages) nav.push(BotKeyboard.callback('Sau ➡️', `admin:members:${groupId}:${safePage + 1}`));
-    rows.push(nav);
-  }
-  rows.push([BotKeyboard.callback('❌ Đóng', 'admin:close')]);
-
-  await upd.answer({});
-  await upd.editMessage({
-    text: toMtcuteHtml(`👥 <b>Thành viên nhóm (${memberIds.length})</b> — Trang ${safePage + 1}/${totalPages}:`),
-    replyMarkup: BotKeyboard.inline(rows),
-  }).catch(() => undefined);
 }
 
 /** Register all inline callback query handlers on the mtcute Dispatcher. */
@@ -381,126 +329,27 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
     }
   });
 
-  // admin:...
-  dp.onCallbackQuery(filters.startsWith('admin:'), async (upd) => {
-    const parts = (upd.dataStr ?? '').split(':');
-    const action = parts[1];
-    if (action === 'close') {
-      await upd.answer({});
-      await upd.client.deleteMessagesById(upd.chat.id, [upd.messageId]).catch(() => undefined);
-      return;
-    }
+  // /info panel callbacks (`i:...`)
+  registerInfoCallbacks(dp, state, { refreshFriendsCache, refreshGroupsCache });
 
-    const api = await requireApi(upd, state);
-    if (!api) return;
-    const groupId = parts[2];
-    if (!groupId) {
-      await upd.answer({ text: '❌ Thiếu groupId.' });
-      return;
-    }
-
-    try {
-      if (action === 'members') {
-        const page = Number(parts[3] ?? '0') || 0;
-        await renderAdminMembers(upd, api, groupId, page);
-        return;
-      }
-
-      if (action === 'pending') {
-        const res = await api.getPendingGroupMembers(groupId);
-        const users = res?.users ?? [];
-        if (users.length === 0) {
-          await upd.answer({ text: '📭 Không có thành viên chờ duyệt.' });
-          return;
-        }
-        const rows = users.slice(0, 10).map((u) => {
-          const name = u.dpn || u.uid;
-          return [
-            BotKeyboard.callback(`✅ ${name.slice(0, 16)}`, `admin:approve:${groupId}:${u.uid}`),
-            BotKeyboard.callback('❌ Từ chối', `admin:reject_mem:${groupId}:${u.uid}`),
-          ];
-        });
-        rows.push([BotKeyboard.callback('⬅️ Đóng', 'admin:close')]);
-        await upd.answer({});
-        await upd.editMessage({
-          text: toMtcuteHtml(`📥 <b>Thành viên chờ duyệt (${users.length}):</b>`),
-          replyMarkup: BotKeyboard.inline(rows),
-        }).catch(() => undefined);
-        return;
-      }
-
-      if (action === 'approve' || action === 'reject_mem') {
-        const uid = parts[3];
-        if (!uid) return;
-        await api.reviewPendingMemberRequest({
-          members: [uid],
-          isApprove: action === 'approve',
-        }, groupId);
-        await upd.answer({
-          text: action === 'approve' ? '✅ Đã duyệt thành viên.' : '❌ Đã từ chối thành viên.',
-        });
-        return;
-      }
-
-      if (action === 'link_on' || action === 'link_off') {
-        if (action === 'link_on') {
-          const res = await api.enableGroupLink(groupId);
-          await upd.answer({ text: '🔗 Đã bật link mời.' });
-          await sendBotHtml(
-            config.telegram.groupId,
-            `🔗 Link mời nhóm: ${escapeHtml(String((res as any)?.link ?? JSON.stringify(res)))}`,
-          ).catch(() => undefined);
-        } else {
-          await api.disableGroupLink(groupId);
-          await upd.answer({ text: '🚫 Đã tắt link mời.' });
-        }
-      }
-    } catch (err) {
-      await upd.answer({ text: `❌ Lỗi: ${String(err)}`, alert: true }).catch(() => undefined);
-    }
-  });
-
-  // gm:<action>:<groupId>:<uid>
+  // gm:<approve|reject>:<groupId>:<uid> (for live Zalo join_request notifications)
   dp.onCallbackQuery(filters.startsWith('gm:'), async (upd) => {
     const [, action, groupId, uid] = (upd.dataStr ?? '').split(':');
     const api = await requireApi(upd, state);
     if (!api || !groupId || !uid) return;
+    if (action !== 'approve' && action !== 'reject') return;
 
     const name = userCache.getNameInGroup(uid, groupId) || userCache.getName(uid) || uid;
     try {
-      if (action === 'select') {
-        await upd.answer({});
-        await upd.editMessage({
-          text: toMtcuteHtml(`👤 Thành viên: <b>${escapeHtml(name)}</b> (<code>${escapeHtml(uid)}</code>)`),
-          replyMarkup: BotKeyboard.inline([
-            [
-              BotKeyboard.callback('⭐ Bổ nhiệm phó nhóm', `gm:promote:${groupId}:${uid}`),
-              BotKeyboard.callback('⬇️ Gỡ phó nhóm', `gm:demote:${groupId}:${uid}`),
-            ],
-            [
-              BotKeyboard.callback('👢 Kick khỏi nhóm', `gm:kick:${groupId}:${uid}`),
-              BotKeyboard.callback('🚫 Chặn khỏi nhóm', `gm:block:${groupId}:${uid}`),
-            ],
-            [BotKeyboard.callback('⬅️ Quay lại danh sách', `admin:members:${groupId}:0`)],
-          ]),
-        }).catch(() => undefined);
-        return;
-      }
-
-      if (action === 'kick') {
-        await api.removeUserFromGroup(uid, groupId);
-        await upd.answer({ text: `✅ Đã kick ${name}` });
-      } else if (action === 'promote') {
-        await api.addGroupDeputy(uid, groupId);
-        await upd.answer({ text: `⭐ Đã bổ nhiệm ${name}` });
-      } else if (action === 'demote') {
-        await api.removeGroupDeputy(uid, groupId);
-        await upd.answer({ text: `⬇️ Đã gỡ quyền phó nhóm của ${name}` });
-      } else if (action === 'block') {
-        await api.addGroupBlockedMember(uid, groupId);
-        await upd.answer({ text: `🚫 Đã chặn ${name}` });
-      }
-      await renderAdminMembers(upd, api, groupId, 0);
+      await api.reviewPendingMemberRequest({
+        members: [uid],
+        isApprove: action === 'approve',
+      }, groupId);
+      const statusText = action === 'approve'
+        ? `✅ Đã duyệt <b>${escapeHtml(name)}</b> (<code>${escapeHtml(uid)}</code>) vào nhóm.`
+        : `❌ Đã từ chối yêu cầu vào nhóm của <b>${escapeHtml(name)}</b> (<code>${escapeHtml(uid)}</code>).`;
+      await upd.answer({ text: action === 'approve' ? '✅ Đã duyệt thành viên.' : '❌ Đã từ chối.' });
+      await upd.editMessage({ text: toMtcuteHtml(statusText) }).catch(() => undefined);
     } catch (err) {
       await upd.answer({ text: `❌ Lỗi thao tác: ${String(err)}`, alert: true }).catch(() => undefined);
     }

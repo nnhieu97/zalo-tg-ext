@@ -383,3 +383,63 @@ test('validateTopicsJson and store.restoreFromJson verify backup integrity and u
     setOnTopicsPersisted(null);
   }
 });
+
+test('msgStore.getLastQuoteByZalo returns the newest quote with valid numeric msgId/cliMsgId for a thread', () => {
+  msgStore.save(6101, ['8581000001'], {
+    msgId: '8581000001',
+    cliMsgId: '1796000001',
+    uidFrom: '10001',
+    ts: '100',
+    msgType: 'webchat',
+    content: 'first',
+    ttl: 0,
+    zaloId: 'u-peer-lq',
+    threadType: 0,
+  });
+  msgStore.save(6102, ['8581000002'], {
+    msgId: '8581000002',
+    cliMsgId: '0',
+    uidFrom: '10001',
+    ts: '200',
+    msgType: 'webchat',
+    content: 'missing cli',
+    ttl: 0,
+    zaloId: 'u-peer-lq',
+    threadType: 0,
+  });
+  msgStore.save(6103, ['8581000003'], {
+    msgId: '8581000003',
+    cliMsgId: '1796000003',
+    uidFrom: '10001',
+    ts: '300',
+    msgType: 'webchat',
+    content: 'latest',
+    ttl: 0,
+    zaloId: 'u-peer-lq',
+    threadType: 0,
+  });
+
+  const latest = msgStore.getLastQuoteByZalo('u-peer-lq', 0);
+  assert.equal(latest?.msgId, '8581000003');
+  assert.equal(latest?.cliMsgId, '1796000003');
+  assert.equal(msgStore.getRecentQuotesByZalo('u-peer-lq', 0, 5).length, 2);
+  assert.equal(msgStore.getLastQuoteByZalo('u-peer-lq', 1), undefined);
+  assert.equal(msgStore.getLastQuoteByZalo('u-nonexistent', 0), undefined);
+});
+
+test('friendsCache.remove and groupsCache.getAll maintain cache snapshots', () => {
+  friendsCache.set([
+    { userId: 'fr-rm-1', displayName: 'One' },
+    { userId: 'fr-rm-2', displayName: 'Two' },
+  ]);
+  friendsCache.remove('fr-rm-1');
+  assert.equal(friendsCache.get('fr-rm-1'), undefined);
+  assert.equal(friendsCache.get('fr-rm-2')?.displayName, 'Two');
+
+  groupsCache.set([{ groupId: 'gr-all-1', name: 'Nhóm Test', totalMember: 5 }]);
+  const all = groupsCache.getAll();
+  assert.equal(all.length, 1);
+  assert.equal(all[0]?.groupId, 'gr-all-1');
+  all.pop();
+  assert.equal(groupsCache.getAll().length, 1);
+});

@@ -494,6 +494,34 @@ export const msgStore = {
     return _tgToQuote.get(tgMsgId);
   },
 
+  /** Return up to `limit` newest stored Zalo quotes with valid IDs for a given thread. */
+  getRecentQuotesByZalo(
+    zaloId: string,
+    threadType: 0 | 1,
+    limit = 5,
+  ): Array<{ tgMsgId: number; quote: ZaloQuoteData }> {
+    const matches: Array<{ tgMsgId: number; quote: ZaloQuoteData }> = [];
+    for (const [tgMsgId, quote] of _tgToQuote.entries()) {
+      if (
+        quote.zaloId === zaloId
+        && quote.threadType === threadType
+        && /^\d+$/.test(quote.msgId)
+        && quote.msgId !== '0'
+        && /^\d+$/.test(quote.cliMsgId)
+        && quote.cliMsgId !== '0'
+      ) {
+        matches.push({ tgMsgId, quote });
+      }
+    }
+    matches.sort((a, b) => b.tgMsgId - a.tgMsgId);
+    return matches.slice(0, limit);
+  },
+
+  /** Find the latest stored Zalo quote metadata for a given thread (e.g. for deleteChat). */
+  getLastQuoteByZalo(zaloId: string, threadType: 0 | 1): ZaloQuoteData | undefined {
+    return this.getRecentQuotesByZalo(zaloId, threadType, 1)[0]?.quote;
+  },
+
   /**
    * Patch quote metadata from a self-echo message.
    * This is crucial for TG→Zalo media messages: initial placeholder quote data
@@ -823,6 +851,10 @@ export const friendsCache = {
     return _friends.find(f => f.userId === userId);
   },
 
+  remove(userId: string): void {
+    _friends = _friends.filter(f => f.userId !== userId);
+  },
+
   stats(): { count: number } {
     return { count: _friends.length };
   },
@@ -858,6 +890,10 @@ export const groupsCache = {
 
   isFresh(): boolean {
     return _groups.length > 0 && Date.now() - _groupsTs < GROUPS_TTL_MS;
+  },
+
+  getAll(): ZaloGroup[] {
+    return [..._groups];
   },
 
   stats(): { count: number } {
