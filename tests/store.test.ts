@@ -22,6 +22,7 @@ const {
   sentMsgStore,
   setOnTopicsPersisted,
   store,
+  tgReactionEchoStore,
   userCache,
   validateTopicsJson,
 } = await import('../src/store.js');
@@ -102,6 +103,21 @@ test('msgStore patches echo metadata without losing thread identity', () => {
     msgType: 'chat.photo',
     content: { href: 'https://x' },
   });
+});
+
+test('msgStore merges stashed self-echo cliMsgId when WebSocket echo beats sendMessage response', () => {
+  msgStore.stashPendingSelfEcho(['fast-echo-1'], {
+    msgId: 'fast-echo-1',
+    cliMsgId: 'cli-fast-1',
+    msgType: 'webchat',
+    content: 'hello',
+  });
+  msgStore.save(9205, ['fast-echo-1'], {
+    ...quote('fast-echo-1', 'dm-fast', 0),
+    cliMsgId: '',
+  });
+  assert.equal(msgStore.getQuote(9205)?.cliMsgId, 'cli-fast-1');
+  assert.equal(msgStore.getQuote(9205)?.content, 'hello');
 });
 
 test('userCache resolves names case- and diacritic-insensitively', () => {
@@ -206,6 +222,19 @@ test('reactionEchoStore consumes exactly the number of marked echoes', () => {
   assert.equal(reactionEchoStore.consume('g', 'm', '/-heart'), false);
 });
 
+test('tgReactionEchoStore normalizes variation selectors and handles removal echoes', () => {
+  tgReactionEchoStore.mark(-1001, 42, '❤');
+  assert.equal(tgReactionEchoStore.consume(-1001, 42, '❤️'), true);
+  assert.equal(tgReactionEchoStore.consume(-1001, 42, '❤'), false);
+
+  tgReactionEchoStore.mark(-1001, 43, '');
+  assert.equal(tgReactionEchoStore.consume(-1001, 43, ''), true);
+
+  tgReactionEchoStore.mark(-1001, 44, '👍');
+  tgReactionEchoStore.cancel(-1001, 44, '👍');
+  assert.equal(tgReactionEchoStore.consume(-1001, 44, '👍'), false);
+});
+
 test('reactionEventDedupeStore normalizes target order and actor names', () => {
   const first = reactionEventDedupeStore.isDuplicateZaloInbound({
     zaloId: 'g-dedupe',
@@ -262,6 +291,27 @@ test('reactionSummaryStore does not duplicate the same actor per emoji', () => {
   reactionSummaryStore.upsert(9401, '❤️', 'Alice');
   reactionSummaryStore.upsert(9401, '👍', 'Bob');
   assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×2 Alice  👍 Bob');
+});
+
+test('reactionSummaryStore removes actor reactions cleanly by name or UID', () => {
+  const entry = reactionSummaryStore.upsert(9403, '❤️', 'Xumi', 'u-xumi');
+  reactionSummaryStore.upsert(9403, '❤️', 'Xumi', 'u-xumi');
+  reactionSummaryStore.upsert(9403, '❤️', 'Ngọc Hiếu', 'u-hieu');
+  reactionSummaryStore.upsert(9403, '❤️', 'Ngọc Hiếu', 'u-hieu');
+  assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×2 Xumi  ❤️ ×2 Ngọc Hiếu');
+
+  // Remove Ngọc Hiếu even if display name resolved differently later, via actorUid
+  reactionSummaryStore.removeActor(9403, 'Bạn', 'u-hieu');
+  assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×2 Xumi');
+
+  // Re-adding starts from ×1 instead of stacking onto the removed count
+  reactionSummaryStore.upsert(9403, '❤️', 'Ngọc Hiếu', 'u-hieu');
+  assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×2 Xumi  ❤️ Ngọc Hiếu');
+
+  // Removing every actor yields empty summary text
+  reactionSummaryStore.removeActor(9403, 'Xumi', 'u-xumi');
+  reactionSummaryStore.removeActor(9403, 'Ngọc Hiếu', 'u-hieu');
+  assert.equal(reactionSummaryStore.buildText(entry), '');
 });
 
 test('pollStore removes stale Telegram and UUID indexes when a poll is replaced', () => {

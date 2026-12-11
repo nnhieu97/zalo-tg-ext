@@ -19,7 +19,7 @@ Tiếng Việt: [README.vi.md](README.vi.md)
 - messages sent in a mapped Telegram topic are sent back to the matching Zalo DM or group;
 - replies, reactions, recalls, albums, files, stickers, GIFs, voice messages, polls, group events and admin actions are tracked through local stores;
 - login can use Zalo Web QR or the PC App API QR flow;
-- optional Telegram Local Bot API mode lets large files and local file paths be handled more reliably.
+- uses `mtcute` MTProto directly for both the bridge Bot and optional User-bot (supports files up to 2 GB without needing a Local Bot API server).
 
 The bridge is designed as a single Telegram bot/router with one active Zalo account. The current codebase is intentionally single-account: Zalo API state, credentials, topic mappings and caches are global.
 
@@ -33,7 +33,7 @@ The bridge is designed as a single Telegram bot/router with one active Zalo acco
 - A Telegram supergroup with forum topics enabled
 - The bot must be admin in that Telegram group
 - A Zalo account that can scan QR login
-- Optional: Docker / Docker Compose for the local Bot API setup
+- `TG_API_ID` & `TG_API_HASH` from https://my.telegram.org/apps (required for `mtcute`)
 
 ## Quick start
 
@@ -91,31 +91,29 @@ Required `.env` keys:
 ```env
 TG_TOKEN=123456:telegram-bot-token
 TG_GROUP_ID=-1001234567890
+TG_API_ID=12345678
+TG_API_HASH=0123456789abcdef0123456789abcdef
 ```
 
-Everything else can be configured interactively: with just those two keys filled in,
-send `/setup` in the bridge group (admin only) — the wizard asks for every optional
-variable one by one using inline buttons for booleans and chat input for free-form
-values, then writes the answers back to `.env` (apply with `/restart`).
+Everything else can be configured interactively: with those four keys filled in,
+send `/setup` in the bridge group (admin only) — the wizard asks for optional Zalo
+behavior variables one by one using inline buttons for booleans and chat input for
+free-form values, then writes the answers back to `.env` (apply with `/restart`).
 Open [.env.example](.env.example) for the full template. Complete configuration reference:
 
 | Variable | Default / example | Used by | Purpose |
 | --- | --- | --- | --- |
 | `TG_TOKEN` | required | app | Telegram bot token from @BotFather. |
 | `TG_GROUP_ID` | required, e.g. `-1001234567890` | app | Telegram supergroup/forum ID. Must be negative; bot must be admin and Topics must be enabled. |
-| `DATA_DIR` | `./data` | app | Persistent store directory for topics, message maps, user cache, polls and auto-reply state. |
+| `TG_API_ID` | required | app | Telegram API ID for `mtcute` (Bot + User-bot); get it from my.telegram.org. |
+| `TG_API_HASH` | required | app | Telegram API hash for `mtcute` (Bot + User-bot); get it from my.telegram.org. |
+| `DATA_DIR` | `./data` | app | Persistent store directory for topics, message maps, user cache, polls, `bot-storage.json`, `user.session` and auto-reply state. |
 | `ZALO_CREDENTIALS_PATH` | `./credentials.json` | app | Zalo login credentials written after QR login. Keep private. |
 | `ZALO_SKIP_MUTED_GROUPS` | `0` | app | `1` skips messages from muted Zalo groups entirely. |
 | `ZALO_MUTE_SILENT` | `1` | app | `1` mirrors Zalo muted threads as silent Telegram messages; `0` always notifies. |
 | `ZALO_DM_NATIVE_REACTION` | `1` | app | `1` shows Zalo reactions in DMs as native Telegram reactions on the message; `0` always uses the aggregated `❤️ Name` summary reply like groups. |
 | `ZALO_EXCLUDE_THREADS` | empty | app | Comma-separated threads to never mirror: `type:id` (type `0`=DM, `1`=group); bare ids count as groups. Their messages, reactions and recalls are ignored entirely. |
-| `LOCAL_BOT_API` | `0` | app | `1` sends Telegram Bot API calls to `TG_LOCAL_SERVER`; `0` uses official `api.telegram.org`. |
-| `TG_LOCAL_SERVER` | `http://127.0.0.1:8081` | app / Compose override | Local Bot API endpoint. Required only when `LOCAL_BOT_API=1`; Compose overrides it to `http://telegram-bot-api:8081`. |
-| `TG_API_ID` | empty | Docker Compose | Telegram API ID for the `telegram-bot-api` container; get it from my.telegram.org. |
-| `TG_API_HASH` | empty | Docker Compose | Telegram API hash for the `telegram-bot-api` container. |
-| `TG_LOCAL_PORT` | `8081` | Docker Compose | Host port exposed by the local Bot API service. |
-| `TGBOTAPI_DATA_DIR` | `./data/bot-api` | `start-local-api.sh` | Data/log directory for a locally installed `telegram-bot-api` binary. Docker Compose does not use this. |
-| `ZALO_TG_SHARED_TMP_ROOT` | auto | app | Shared temp root for file paths that must be visible to both the bridge and local Bot API. Defaults to `/tmp` in local mode on POSIX, otherwise OS temp. |
+| `ZALO_TG_SHARED_TMP_ROOT` | auto | app | Optional temp root override for media files downloaded/converted during transfers (defaults to OS temp). |
 | `ZALO_TG_RUNNER` | unset | app / Compose | Set to `1` only when an external supervisor restarts the process after update/restart exit codes. Do not set `0`; leave unset. |
 | `NODE_ENV` | Docker sets `production` | Docker / Node | Runtime mode; normally managed by Docker. |
 | `ZALO_TG_TUI` | enabled | app | `0` disables the live TUI/dashboard and prints normal logs. |

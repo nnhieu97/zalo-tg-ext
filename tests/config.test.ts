@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 const cwd = path.resolve(import.meta.dirname, '..');
 
 const CONFIG_KEYS = [
-  'TG_TOKEN', 'TG_GROUP_ID', 'LOCAL_BOT_API', 'TG_LOCAL_SERVER',
+  'TG_TOKEN', 'TG_GROUP_ID', 'TG_API_ID', 'TG_API_HASH',
   'DATA_DIR', 'ZALO_CREDENTIALS_PATH', 'ZALO_SKIP_MUTED_GROUPS', 'ZALO_MUTE_SILENT',
   'ZALO_DM_NATIVE_REACTION', 'ZALO_EXCLUDE_THREADS',
 ] as const;
@@ -95,24 +95,19 @@ test('config parses ZALO_EXCLUDE_THREADS into type:id keys and defaults bare ids
   assert.deepEqual(JSON.parse(empty.stdout).zalo.excludeThreads, {});
 });
 
-test('local Bot API mode requires a valid HTTP URL and trims trailing slashes', () => {
-  const missing = runConfig({ ...valid, LOCAL_BOT_API: '1' });
-  assert.notEqual(missing.status, 0);
-  assert.match(missing.stderr, /TG_LOCAL_SERVER/);
-
-  const invalid = runConfig({ ...valid, LOCAL_BOT_API: '1', TG_LOCAL_SERVER: 'file:///tmp/bot' });
-  assert.notEqual(invalid.status, 0);
-  assert.match(invalid.stderr, /http or https/);
-
-  const enabled = runConfig({
+test('config parses TG_API_ID and TG_API_HASH and defaults invalid values cleanly', () => {
+  const configured = runConfig({
     ...valid,
-    LOCAL_BOT_API: 'true',
-    TG_LOCAL_SERVER: 'http://localhost:8079///',
+    TG_API_ID: ' 123456 ',
+    TG_API_HASH: ' abcd1234 ',
   });
-  assert.equal(enabled.status, 0, enabled.stderr);
-  assert.equal(JSON.parse(enabled.stdout).telegram.localServer, 'http://localhost:8079');
+  assert.equal(configured.status, 0, configured.stderr);
+  const parsed = JSON.parse(configured.stdout);
+  assert.equal(parsed.telegram.apiId, 123456);
+  assert.equal(parsed.telegram.apiHash, 'abcd1234');
+  assert.equal(parsed.telegram.localServer, undefined);
 
-  const disabled = runConfig({ ...valid, LOCAL_BOT_API: '0', TG_LOCAL_SERVER: 'not a URL' });
-  assert.equal(disabled.status, 0, disabled.stderr);
-  assert.equal(JSON.parse(disabled.stdout).telegram.localServer, null);
+  const invalid = runConfig({ ...valid, TG_API_ID: 'not-a-number' });
+  assert.equal(invalid.status, 0, invalid.stderr);
+  assert.equal(JSON.parse(invalid.stdout).telegram.apiId, 0);
 });

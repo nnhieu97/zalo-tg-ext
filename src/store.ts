@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'fs';
 import { gzipSync, gunzipSync } from 'zlib';
 import path from 'path';
+import type { FileLocation } from '@mtcute/node';
 import { config } from './config.js';
 
 /**
@@ -379,6 +380,16 @@ const _msgKeyOrder: string[] = [];
 /** Số lượng zaloMsgId trỏ đến mỗi tgMsgId (để tránh xoá quote sớm) */
 const _tgRefCount = new Map<number, number>();
 
+type SelfEchoPatch = Partial<Pick<ZaloQuoteData, 'msgId' | 'cliMsgId' | 'msgType' | 'content' | 'ts' | 'ttl'>>;
+const SELF_ECHO_TTL_MS = 30_000;
+const _pendingSelfEchoes = new Map<string, { patch: SelfEchoPatch; ts: number }>();
+
+function prunePendingSelfEchoes(now = Date.now()): void {
+  for (const [key, entry] of _pendingSelfEchoes) {
+    if (now - entry.ts > SELF_ECHO_TTL_MS) _pendingSelfEchoes.delete(key);
+  }
+}
+
 function _evictOne(): void {
   const old = _msgKeyOrder.shift();
   if (!old) return;
@@ -442,8 +453,35 @@ export const msgStore = {
       }
       _zaloToTg.set(id, tgMsgId);
     }
-    _tgToQuote.set(tgMsgId, quote);
+    const mergedQuote: ZaloQuoteData = { ...quote };
+    if (!mergedQuote.cliMsgId || mergedQuote.cliMsgId === '0') {
+      prunePendingSelfEchoes();
+      for (const id of validIds) {
+        const pending = _pendingSelfEchoes.get(id);
+        if (pending) {
+          Object.assign(mergedQuote, pending.patch);
+          _pendingSelfEchoes.delete(id);
+          break;
+        }
+      }
+    }
+    _tgToQuote.set(tgMsgId, mergedQuote);
     _scheduleMsgPersist();
+  },
+
+  /**
+   * Stash self-echo metadata briefly when Zalo's WebSocket echo beats the
+   * outbound `api.sendMessage` HTTP response so `msgStore.save()` can merge
+   * `cliMsgId` and content immediately.
+   */
+  stashPendingSelfEcho(zaloMsgIds: string[], patch: SelfEchoPatch): void {
+    const validIds = zaloMsgIds.filter(id => id && id !== '0');
+    if (validIds.length === 0) return;
+    const now = Date.now();
+    prunePendingSelfEchoes(now);
+    for (const id of validIds) {
+      _pendingSelfEchoes.set(id, { patch, ts: now });
+    }
   },
 
   /** Get the Telegram message_id for a given Zalo message ID. */
@@ -1006,6 +1044,8 @@ export interface ReactionSummaryEntry {
   /** emoji → actor display name → count (Zalo lets one person drop the same
    *  icon multiple times; total is a real number, e.g. ❤️ ×3) */
   reactions: Record<string, Record<string, number>>;
+  /** Optional UID → display name index so removals match even if display name changed. */
+  actorNamesByUid?: Record<string, string>;
   debounceTimer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -1013,7 +1053,7 @@ const _reactionSummaries = new Map<number, ReactionSummaryEntry>(); // tgMsgId �
 
 export const reactionSummaryStore = {
   /** Add or update a reaction. Returns the entry for this tgMsgId. */
-  upsert(tgMsgId: number, emoji: string, actorName: string): ReactionSummaryEntry {
+  upsert(tgMsgId: number, emoji: string, actorName: string, actorUid?: string): ReactionSummaryEntry {
     if (_reactionSummaries.size >= 500) {
       const toDelete: number[] = [];
       for (const [id, e] of _reactionSummaries) {
@@ -1027,9 +1067,42 @@ export const reactionSummaryStore = {
       entry = { summaryTgMsgId: null, lastSentText: '', reactions: {}, debounceTimer: null };
       _reactionSummaries.set(tgMsgId, entry);
     }
+    if (actorUid) {
+      if (!entry.actorNamesByUid) entry.actorNamesByUid = {};
+      entry.actorNamesByUid[actorUid] = actorName;
+    }
     if (!entry.reactions[emoji]) entry.reactions[emoji] = {};
     entry.reactions[emoji]![actorName] = (entry.reactions[emoji]![actorName] ?? 0) + 1;
     return entry;
+  },
+
+  /** Remove all reactions belonging to an actor (when Zalo emits rIcon === ''). */
+  removeActor(tgMsgId: number, actorName: string, actorUid?: string): ReactionSummaryEntry | undefined {
+    const entry = _reactionSummaries.get(tgMsgId);
+    if (!entry) return undefined;
+
+    const candidateNames = new Set<string>([actorName]);
+    const trackedName = actorUid ? entry.actorNamesByUid?.[actorUid] : undefined;
+    if (trackedName) candidateNames.add(trackedName);
+
+    for (const [emoji, actors] of Object.entries(entry.reactions)) {
+      for (const name of candidateNames) {
+        delete actors[name];
+      }
+      if (Object.keys(actors).length === 0) {
+        delete entry.reactions[emoji];
+      }
+    }
+    if (actorUid && entry.actorNamesByUid) {
+      delete entry.actorNamesByUid[actorUid];
+    }
+    return entry;
+  },
+
+  clear(tgMsgId: number): void {
+    const entry = _reactionSummaries.get(tgMsgId);
+    if (entry?.debounceTimer) clearTimeout(entry.debounceTimer);
+    _reactionSummaries.delete(tgMsgId);
   },
 
   setSummaryMsgId(tgMsgId: number, summaryMsgId: number): void {
@@ -1053,51 +1126,95 @@ export const reactionSummaryStore = {
 };
 
 const REACTION_ECHO_TTL_MS = 8_000;
-const _pendingReactionEchoes = new Map<string, { count: number; ts: number }>();
+
+interface PendingReactionEcho {
+  count: number;
+  ts: number;
+}
+
+function createReactionEchoTracker() {
+  const pending = new Map<string, PendingReactionEcho>();
+
+  function prune(now = Date.now()): void {
+    for (const [key, entry] of pending.entries()) {
+      if (now - entry.ts > REACTION_ECHO_TTL_MS) pending.delete(key);
+    }
+  }
+
+  function decrement(key: string): void {
+    const entry = pending.get(key);
+    if (!entry) return;
+    if (entry.count <= 1) {
+      pending.delete(key);
+      return;
+    }
+    pending.set(key, { ...entry, count: entry.count - 1 });
+  }
+
+  return {
+    mark(key: string): void {
+      const now = Date.now();
+      prune(now);
+      const existing = pending.get(key);
+      pending.set(key, { count: (existing?.count ?? 0) + 1, ts: now });
+    },
+
+    consume(key: string): boolean {
+      const now = Date.now();
+      prune(now);
+      const entry = pending.get(key);
+      if (!entry) return false;
+      decrement(key);
+      return true;
+    },
+
+    cancel(key: string): void {
+      prune();
+      decrement(key);
+    },
+  };
+}
+
+const _zaloReactionEchoes = createReactionEchoTracker();
+const _tgReactionEchoes = createReactionEchoTracker();
 
 function reactionEchoKey(zaloId: string, targetMsgId: string, icon: string): string {
   return `${zaloId}::${targetMsgId}::${icon}`;
 }
 
-function prunePendingReactionEchoes(now = Date.now()): void {
-  for (const [key, entry] of _pendingReactionEchoes.entries()) {
-    if (now - entry.ts > REACTION_ECHO_TTL_MS) _pendingReactionEchoes.delete(key);
-  }
+export function normalizeTgReactionEmoji(emoji: string): string {
+  return emoji.replace(/\uFE0F/g, '').trim();
 }
 
-function decrementPendingReactionEcho(key: string): void {
-  const entry = _pendingReactionEchoes.get(key);
-  if (!entry) return;
-  if (entry.count <= 1) {
-    _pendingReactionEchoes.delete(key);
-    return;
-  }
-  _pendingReactionEchoes.set(key, { ...entry, count: entry.count - 1 });
+function tgReactionEchoKey(chatId: number, messageId: number, emoji: string): string {
+  return `${chatId}::${messageId}::${normalizeTgReactionEmoji(emoji)}`;
 }
 
 export const reactionEchoStore = {
   mark(zaloId: string, targetMsgId: string, icon: string): void {
-    const now = Date.now();
-    prunePendingReactionEchoes(now);
-    const key = reactionEchoKey(zaloId, targetMsgId, icon);
-    const existing = _pendingReactionEchoes.get(key);
-    _pendingReactionEchoes.set(key, { count: (existing?.count ?? 0) + 1, ts: now });
+    _zaloReactionEchoes.mark(reactionEchoKey(zaloId, targetMsgId, icon));
   },
 
   consume(zaloId: string, targetMsgId: string, icon: string): boolean {
-    const now = Date.now();
-    prunePendingReactionEchoes(now);
-    const key = reactionEchoKey(zaloId, targetMsgId, icon);
-    const entry = _pendingReactionEchoes.get(key);
-    if (!entry) return false;
-    decrementPendingReactionEcho(key);
-    return true;
+    return _zaloReactionEchoes.consume(reactionEchoKey(zaloId, targetMsgId, icon));
   },
 
   cancel(zaloId: string, targetMsgId: string, icon: string): void {
-    prunePendingReactionEchoes();
-    const key = reactionEchoKey(zaloId, targetMsgId, icon);
-    decrementPendingReactionEcho(key);
+    _zaloReactionEchoes.cancel(reactionEchoKey(zaloId, targetMsgId, icon));
+  },
+};
+
+export const tgReactionEchoStore = {
+  mark(chatId: number, messageId: number, emoji: string): void {
+    _tgReactionEchoes.mark(tgReactionEchoKey(chatId, messageId, emoji));
+  },
+
+  consume(chatId: number, messageId: number, emoji: string): boolean {
+    return _tgReactionEchoes.consume(tgReactionEchoKey(chatId, messageId, emoji));
+  },
+
+  cancel(chatId: number, messageId: number, emoji: string): void {
+    _tgReactionEchoes.cancel(tgReactionEchoKey(chatId, messageId, emoji));
   },
 };
 
@@ -1194,6 +1311,7 @@ export const reactionEventDedupeStore = {
 
 export interface MediaGroupItem {
   fileId:    string;
+  media?:    FileLocation;
   fname:     string;
   fileSize?: number;
   caption?:  string;
@@ -1257,12 +1375,18 @@ interface ZaloAlbumItem {
   zaloQuote: ZaloQuoteData | undefined;
 }
 
+export interface TgSendBase {
+  threadId: number;
+  replyTo?: number;
+  silent?: boolean;
+}
+
 interface ZaloAlbumBuffer {
   timer:      ReturnType<typeof setTimeout>;
   items:      ZaloAlbumItem[];
   senderName: string;
   topicId:    number;
-  tgBase:     { message_thread_id: number; reply_parameters?: { message_id: number; allow_sending_without_reply: boolean }; disable_notification?: boolean };
+  tgBase:     TgSendBase;
   caption?:   string;
 }
 

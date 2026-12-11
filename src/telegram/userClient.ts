@@ -1,15 +1,11 @@
 import {
     TelegramClient,
     MemoryStorage,
-    InputMedia,
-    html,
     getMarkedPeerId,
     type Message,
-    type UploadedFile,
     type tl,
 } from '@mtcute/node';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'fs';
-import { stat } from 'fs/promises';
 import path from 'path';
 import { config } from '../config.js';
 import { sentMsgStore } from '../store.js';
@@ -18,6 +14,7 @@ import {
     normalizePeerNotifyMute,
     normalizeTargetMuteUntil,
 } from '../utils/mute.js';
+import { MTCUTE_FULL_NETWORK_OPTIONS, type SendRpcWrapper } from './mediaSender.js';
 
 let _userClient: TelegramClient | null = null;
 let _userSelfId: number | null = null;
@@ -70,6 +67,15 @@ export function getUserSelfId(): number | null {
     return _userSelfId;
 }
 
+export async function stopUserClient(): Promise<void> {
+    if (!_userClient) return;
+    const client = _userClient;
+    _userClient = null;
+    _userSelfId = null;
+    _groupInputPeer = null;
+    await client.destroy();
+}
+
 /**
  * Khởi tạo client User-bot (mtcute MTProto).
  * Sử dụng MemoryStorage + String Session file để hoạt động thuần túy trên JavaScript/TypeScript,
@@ -97,25 +103,7 @@ export async function initUserClient(): Promise<TelegramClient | null> {
             apiId: config.telegram.apiId,
             apiHash: config.telegram.apiHash,
             storage: new MemoryStorage(),
-            network: {
-                // Keep upload connections alive 5 minutes (default 60s) to avoid
-                // repeated MTProto handshake delays on consecutive media sends.
-                inactivityTimeout: 5 * 60_000,
-                // Use 8 parallel upload sockets across DCs (default caps DC 2/4 at 4)
-                // while keeping main = 0 (recommended default).
-                connectionCount: (kind, _dcId, isPremium) => {
-                    switch (kind) {
-                        case 'main':
-                            return 0;
-                        case 'upload':
-                            return isPremium ? 12 : 8;
-                        case 'download':
-                            return isPremium ? 8 : 2;
-                        case 'downloadSmall':
-                            return 2;
-                    }
-                },
-            },
+            network: MTCUTE_FULL_NETWORK_OPTIONS,
         });
 
         if (!savedSession && !process.stdin.isTTY) {
@@ -334,271 +322,29 @@ export async function syncTelegramTopicMute(
     }
 }
 
-export interface UserSendOptions {
-    threadId: number;
-    replyTo?: number;
-    caption?: string;
-    fileName?: string;
-    title?: string;
-    address?: string;
-}
-
 /**
- * Upload a local file ahead of sendMedia/sendMediaGroup using larger chunks
- * (up to 512 KB) and 4 pipelined requests per upload socket. Also runs outside
- * trackUserBotSend so user messages in the same topic never stall waiting for uploads.
+ * Run a Telegram send operation through the User-bot client while wrapping
+ * only the final send RPC in `trackUserBotSend` + echo suppression.
  */
-async function uploadLocalFile(
-    client: TelegramClient,
-    localPath: string,
-    fileName?: string,
-    requirePhotoMeta = false,
-): Promise<UploadedFile> {
-    const cleanPath = localPath.startsWith('file:') ? localPath.slice(5) : localPath;
-    let partSize = 128;
-    try {
-        const { size } = await stat(cleanPath);
-        if (size >= 4 * 1024 * 1024) partSize = 512;
-        else if (size >= 1 * 1024 * 1024) partSize = 256;
-    } catch { /* fallback to 128 KB */ }
-
-    return client.uploadFile({
-        file: cleanPath,
-        fileName,
-        partSize,
-        requestsPerConnection: 4,
-        requireFileSize: requirePhotoMeta,
-        requireExtension: requirePhotoMeta,
-    });
-}
-
-async function sendSingleAsUser(
+export async function sendViaUserClient<T>(
     threadId: number,
-    fn: (client: TelegramClient) => Promise<Message>,
-): Promise<Message> {
+    sender: (client: TelegramClient, wrapSend: SendRpcWrapper) => Promise<T>,
+): Promise<T> {
     if (!_userClient) throw new Error('User-bot client chưa sẵn sàng');
     const client = _userClient;
-    return sentMsgStore.trackUserBotSend(threadId, async () => {
-        const sent = await fn(client);
-        sentMsgStore.markUserBotEcho(sent.id);
-        return sent;
-    });
-}
-
-/**
- * mtcute's `html()` follows HTML whitespace rules and collapses plain `\n`
- * outside `<pre>` blocks into spaces. Convert newlines to `<br>` outside `<pre>`
- * so multi-line messages and captions keep Bot-API-compatible line breaks.
- */
-function toMtcuteHtml(text: string) {
-    const normalized = text
-        .split(/(<pre(?:\s[^>]*)?>[\s\S]*?<\/pre>)/gi)
-        .map((part, i) => (i % 2 === 1 ? part : part.replace(/\r?\n/g, '<br>')))
-        .join('');
-    return html(normalized);
-}
-
-export async function sendTextAsUser(
-    text: string,
-    options: UserSendOptions,
-): Promise<Message> {
-    return sendSingleAsUser(options.threadId, client =>
-        client.sendText(
-            config.telegram.groupId,
-            toMtcuteHtml(text),
-            {
-                threadId: options.threadId,
-                replyTo: options.replyTo,
-            },
-        ),
-    );
-}
-
-export async function sendPhotoAsUser(
-    localPath: string,
-    options: UserSendOptions,
-): Promise<Message> {
-    if (!_userClient) throw new Error('User-bot client chưa sẵn sàng');
-    const base = path.basename(localPath);
-    const fileName = options.fileName ?? (path.extname(base) ? base : `${base}.jpg`);
-    const uploaded = await uploadLocalFile(_userClient, localPath, fileName, true);
-    return sendSingleAsUser(options.threadId, client =>
-        client.sendMedia(
-            config.telegram.groupId,
-            InputMedia.photo(uploaded, {
-                caption: options.caption ? toMtcuteHtml(options.caption) : undefined,
-            }),
-            {
-                threadId: options.threadId,
-                replyTo: options.replyTo,
-            },
-        ),
-    );
-}
-
-export async function sendMediaGroupAsUser(
-    items: Array<{ localPath: string; caption?: string }>,
-    options: UserSendOptions,
-): Promise<Message[]> {
-    if (!_userClient) throw new Error('User-bot client chưa sẵn sàng');
-    const client = _userClient;
-    const uploadedItems = await Promise.all(
-        items.map(async item => {
-            const base = path.basename(item.localPath);
-            const fileName = path.extname(base) ? base : `${base}.jpg`;
-            const uploaded = await uploadLocalFile(client, item.localPath, fileName, true);
-            return InputMedia.photo(uploaded, {
-                caption: item.caption ? toMtcuteHtml(item.caption) : undefined,
-            });
-        }),
-    );
-    return sentMsgStore.trackUserBotSend(options.threadId, async () => {
-        const sentMsgs = await client.sendMediaGroup(
-            config.telegram.groupId,
-            uploadedItems,
-            {
-                threadId: options.threadId,
-                replyTo: options.replyTo,
-            },
-        );
-        for (const sent of sentMsgs) {
-            sentMsgStore.markUserBotEcho(sent.id);
-        }
-        return sentMsgs;
-    });
-}
-
-export async function sendVideoAsUser(
-    localPath: string,
-    options: UserSendOptions,
-): Promise<Message> {
-    if (!_userClient) throw new Error('User-bot client chưa sẵn sàng');
-    const rawExt = path.extname(localPath).toLowerCase();
-    const videoExt = rawExt && rawExt !== '.bin' ? rawExt : '.mp4';
-    const fileName = options.fileName ?? `video_${Date.now()}${videoExt}`;
-    const uploaded = await uploadLocalFile(_userClient, localPath, fileName);
-    return sendSingleAsUser(options.threadId, client =>
-        client.sendMedia(
-            config.telegram.groupId,
-            InputMedia.video(uploaded, {
-                fileName,
-                supportsStreaming: true,
-                caption: options.caption ? toMtcuteHtml(options.caption) : undefined,
-            }),
-            {
-                threadId: options.threadId,
-                replyTo: options.replyTo,
-            },
-        ),
-    );
-}
-
-export async function sendVoiceAsUser(
-    localPath: string,
-    options: UserSendOptions,
-): Promise<Message> {
-    if (!_userClient) throw new Error('User-bot client chưa sẵn sàng');
-    const fileName = options.fileName ?? path.basename(localPath);
-    const uploaded = await uploadLocalFile(_userClient, localPath, fileName);
-    return sendSingleAsUser(options.threadId, client =>
-        client.sendMedia(
-            config.telegram.groupId,
-            InputMedia.voice(uploaded, {
-                caption: options.caption ? toMtcuteHtml(options.caption) : undefined,
-            }),
-            {
-                threadId: options.threadId,
-                replyTo: options.replyTo,
-            },
-        ),
-    );
-}
-
-export async function sendAnimationAsUser(
-    localPath: string,
-    options: UserSendOptions,
-): Promise<Message> {
-    if (!_userClient) throw new Error('User-bot client chưa sẵn sàng');
-    const fileName = options.fileName ?? path.basename(localPath);
-    const uploaded = await uploadLocalFile(_userClient, localPath, fileName);
-    return sendSingleAsUser(options.threadId, client =>
-        client.sendMedia(
-            config.telegram.groupId,
-            InputMedia.animation(uploaded, {
-                fileName,
-                caption: options.caption ? toMtcuteHtml(options.caption) : undefined,
-            }),
-            {
-                threadId: options.threadId,
-                replyTo: options.replyTo,
-            },
-        ),
-    );
-}
-
-export async function sendFileAsUser(
-    localPath: string,
-    options: UserSendOptions,
-): Promise<Message> {
-    if (!_userClient) throw new Error('User-bot client chưa sẵn sàng');
-    const fileName = options.fileName ?? path.basename(localPath);
-    const uploaded = await uploadLocalFile(_userClient, localPath, fileName);
-    return sendSingleAsUser(options.threadId, client =>
-        client.sendMedia(
-            config.telegram.groupId,
-            InputMedia.document(uploaded, {
-                fileName,
-                caption: options.caption ? toMtcuteHtml(options.caption) : undefined,
-            }),
-            {
-                threadId: options.threadId,
-                replyTo: options.replyTo,
-            },
-        ),
-    );
-}
-
-export async function sendStickerAsUser(
-    localPath: string,
-    options: UserSendOptions,
-): Promise<Message> {
-    if (!_userClient) throw new Error('User-bot client chưa sẵn sàng');
-    const base = path.basename(localPath);
-    const fileName = options.fileName ?? (path.extname(base) ? base : `${base}.webp`);
-    const uploaded = await uploadLocalFile(_userClient, localPath, fileName);
-    return sendSingleAsUser(options.threadId, client =>
-        client.sendMedia(
-            config.telegram.groupId,
-            InputMedia.sticker(uploaded, { isAnimated: false }),
-            {
-                threadId: options.threadId,
-                replyTo: options.replyTo,
-            },
-        ),
-    );
-}
-
-export async function sendLocationAsUser(
-    latitude: number,
-    longitude: number,
-    options: UserSendOptions,
-): Promise<Message> {
-    const media = options.title && options.address
-        ? InputMedia.venue({
-            latitude,
-            longitude,
-            title: options.title,
-            address: options.address,
-        })
-        : InputMedia.geo(latitude, longitude);
-    return sendSingleAsUser(options.threadId, client =>
-        client.sendMedia(
-            config.telegram.groupId,
-            media,
-            {
-                threadId: options.threadId,
-                replyTo: options.replyTo,
-            },
-        ),
-    );
+    const wrapSend: SendRpcWrapper = (rpc) =>
+        sentMsgStore.trackUserBotSend(threadId, async () => {
+            const res = await rpc();
+            if (Array.isArray(res)) {
+                for (const item of res) {
+                    if (item && typeof item === 'object' && 'id' in item && typeof item.id === 'number') {
+                        sentMsgStore.markUserBotEcho(item.id);
+                    }
+                }
+            } else if (res && typeof res === 'object' && 'id' in res && typeof (res as { id?: unknown }).id === 'number') {
+                sentMsgStore.markUserBotEcho((res as { id: number }).id);
+            }
+            return res;
+        });
+    return sender(client, wrapSend);
 }

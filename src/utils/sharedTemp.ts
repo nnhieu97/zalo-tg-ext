@@ -9,7 +9,6 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { config } from '../config.js';
 
 const dirCache = new Map<string, string>();
 
@@ -32,14 +31,11 @@ function currentUserToken(): string {
 }
 
 function sharedDirMode(): number {
-  // Local Bot API runs in another process/container and must be able to read
-  // file:// uploads by absolute path. Official api.telegram.org only needs the
-  // bridge process to read its own temp files, so keep those directories private.
-  return config.telegram.localServer ? 0o755 : 0o700;
+  return 0o700;
 }
 
 function sharedFileMode(): number {
-  return config.telegram.localServer ? 0o644 : 0o600;
+  return 0o600;
 }
 
 function verifyWritableDirectory(dir: string): boolean {
@@ -61,34 +57,24 @@ function verifyWritableDirectory(dir: string): boolean {
 }
 
 /**
- * Root for files that may need to be visible to both the bridge and a local
- * Telegram Bot API server. Override with ZALO_TG_SHARED_TMP_ROOT when Docker
- * mounts a different shared path into both containers.
+ * Root for bridge temp files. Override with ZALO_TG_SHARED_TMP_ROOT if needed.
  */
 export function getSharedTempRoot(): string {
   const override = process.env.ZALO_TG_SHARED_TMP_ROOT?.trim();
   if (override) return path.resolve(override);
-
-  // In local mode the Bot API server reads file:// paths from its own
-  // filesystem namespace. The project mounts /tmp into both containers/processes.
-  if (config.telegram.localServer && process.platform !== 'win32') return '/tmp';
-
   return os.tmpdir();
 }
 
 /**
- * Return a writable, Bot-API-readable temp directory for a namespace.
+ * Return a writable temp directory for a namespace.
  *
- * Older releases used fixed paths such as /tmp/zalo-tg/zalo-qr.png. In Docker,
- * those paths can be left behind as root-owned files/directories by a previous
- * run or by the host bind mount, causing EACCES for the non-root runtime user.
- * This resolver first tries the stable path, then falls back to a user-scoped
- * and finally a unique directory under the same shared root.
+ * Falls back to a user-scoped or unique directory under the same root if a
+ * historical fixed path cannot be written by the current user.
  */
 export function getSharedTempDir(namespace = 'zalo-tg'): string {
   const root = getSharedTempRoot();
   const safeNamespace = sanitizePathSegment(namespace, 'zalo-tg');
-  const cacheKey = `${root}\0${safeNamespace}\0${config.telegram.localServer ? 'local' : 'remote'}`;
+  const cacheKey = `${root}\0${safeNamespace}`;
   const cached = dirCache.get(cacheKey);
   if (cached && verifyWritableDirectory(cached)) return cached;
 

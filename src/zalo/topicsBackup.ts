@@ -1,6 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
-import path from 'path';
-import type { Context } from 'telegraf';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { BotKeyboard, InputMedia } from '@mtcute/node';
+import { filters, type Dispatcher } from '@mtcute/dispatcher';
+
 import { config } from '../config.js';
 import {
   getTopicsFilePath,
@@ -8,7 +10,9 @@ import {
   store,
   validateTopicsJson,
 } from '../store.js';
-import { tgBot } from '../telegram/bot.js';
+import { getBotClient, isTelegramGroupAdmin } from '../telegram/botClient.js';
+import { toMtcuteHtml } from '../telegram/html.js';
+import { sendDocumentFile, sendHtmlText, uploadLocalFile } from '../telegram/mediaSender.js';
 import { findLatestDocumentByName, isUserClientReady } from '../telegram/userClient.js';
 import { escapeHtml } from '../utils/format.js';
 import { tgQueue } from '../utils/tgQueue.js';
@@ -101,16 +105,16 @@ async function resolveBackupIdentity(api: ZaloAPI): Promise<{ phoneLabel: string
 function isMessageMissingError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
-    msg.includes('message to edit not found')
-    || msg.includes('message_id_invalid')
+    msg.includes('message_id_invalid')
     || msg.includes('message not found')
+    || msg.includes('message_edit_time_expired')
     || msg.includes("message can't be edited")
   );
 }
 
 function isMessageNotModifiedError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return msg.includes('message is not modified');
+  return msg.includes('message_not_modified') || msg.includes('message is not modified');
 }
 
 async function performBackup(api: ZaloAPI): Promise<void> {
@@ -127,6 +131,7 @@ async function performBackup(api: ZaloAPI): Promise<void> {
     return;
   }
 
+  const client = getBotClient();
   const { phoneLabel, fileName } = await resolveBackupIdentity(api);
   const topicCount = store.all().length;
   const caption = `💾 Sao lưu topics.json tài khoản Zalo ${phoneLabel} (${topicCount} topics)`;
@@ -134,17 +139,16 @@ async function performBackup(api: ZaloAPI): Promise<void> {
 
   if (meta && meta.fileName === fileName) {
     try {
+      const uploaded = await uploadLocalFile(client, fileBuf, fileName);
       await tgQueue(() =>
-        tgBot.telegram.editMessageMedia(
-          config.telegram.groupId,
-          meta.messageId,
-          undefined,
-          {
-            type: 'document',
-            media: { source: fileBuf, filename: fileName },
-            caption,
-          },
-        ),
+        client.editMessage({
+          chatId: config.telegram.groupId,
+          message: meta.messageId,
+          media: InputMedia.document(uploaded, {
+            fileName,
+            caption: toMtcuteHtml(caption),
+          }),
+        }),
       );
       return;
     } catch (err) {
@@ -159,14 +163,14 @@ async function performBackup(api: ZaloAPI): Promise<void> {
 
   try {
     const sent = await tgQueue(() =>
-      tgBot.telegram.sendDocument(
-        config.telegram.groupId,
-        { source: fileBuf, filename: fileName },
-        { caption, disable_notification: true },
-      ),
+      sendDocumentFile(client, config.telegram.groupId, fileBuf, {
+        fileName,
+        caption,
+        silent: true,
+      }),
     );
     writeBackupMeta({
-      messageId: sent.message_id,
+      messageId: sent.id,
       fileName,
       phoneLabel,
     });
@@ -201,18 +205,15 @@ export async function initTopicsBackupAndRestore(
   const topicsPath = getTopicsFilePath();
   const hasTopics = existsSync(topicsPath) && store.all().length > 0;
   if (hasTopics) {
-    // Đẩy/đối chiếu bản backup ngay lúc khởi động (hữu ích khi mới nâng cấp
-    // từ bản chưa có topics-backup.json hoặc tin backup trên TG bị xoá)
     enqueueTopicsBackup(api);
     return;
   }
 
+  const client = getBotClient();
+
   try {
     await tgQueue(() =>
-      tgBot.telegram.sendMessage(
-        config.telegram.groupId,
-        'Không có sẵn dữ liệu topics.json trong thư mục cài đặt.',
-      ),
+      sendHtmlText(client, config.telegram.groupId, 'Không có sẵn dữ liệu topics.json trong thư mục cài đặt.'),
     );
   } catch (err) {
     console.warn('[TopicsBackup] Không gửi được thông báo thiếu topics.json:', err);
@@ -232,10 +233,7 @@ export async function initTopicsBackupAndRestore(
 
   // Tin nhắn 1: gửi file backup hợp lệ để người dùng xem trước
   const fileMsg = await tgQueue(() =>
-    tgBot.telegram.sendDocument(
-      config.telegram.groupId,
-      { source: rawBuf, filename: fileName },
-    ),
+    sendDocumentFile(client, config.telegram.groupId, rawBuf, { fileName }),
   );
 
   const restoreId = Date.now().toString(36);
@@ -244,78 +242,66 @@ export async function initTopicsBackupAndRestore(
     rawJson,
     fileName,
     phoneLabel,
-    fileMessageId: fileMsg.message_id,
+    fileMessageId: fileMsg.id,
     onRestored,
   };
 
   // Tin nhắn 2: hỏi xác nhận khôi phục với 2 nút Đồng ý / Hủy bỏ
   await tgQueue(() =>
-    tgBot.telegram.sendMessage(
+    sendHtmlText(
+      client,
       config.telegram.groupId,
       `Đã tìm thấy dữ liệu topics.json được sao lưu cho tài khoản Zalo ${escapeHtml(phoneLabel)}. Bạn có muốn khôi phục nó không?`,
       {
-        parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: 'Đồng ý', callback_data: `topics_restore:accept:${restoreId}` },
-              { text: 'Hủy bỏ', callback_data: `topics_restore:cancel:${restoreId}` },
-            ],
-          ],
-        },
+        replyMarkup: BotKeyboard.inline([[
+          BotKeyboard.callback('Đồng ý', `topics_restore:accept:${restoreId}`),
+          BotKeyboard.callback('Hủy bỏ', `topics_restore:cancel:${restoreId}`),
+        ]]),
       },
     ),
   );
 }
 
-export async function handleTopicsRestoreCallback(
-  ctx: Context,
-  data: string,
-  isAdmin: (userId: number) => Promise<boolean>,
-): Promise<boolean> {
-  if (!data.startsWith('topics_restore:')) return false;
-
-  const userId = ctx.from?.id;
-  if (userId === undefined || !await isAdmin(userId)) {
-    await ctx.answerCbQuery('⛔ Chỉ admin Telegram mới có thể thao tác.', { show_alert: true }).catch(() => undefined);
-    return true;
-  }
-
-  const [, action, restoreId] = data.split(':');
-  const pending = _pendingRestore;
-  if (!pending || pending.id !== restoreId) {
-    await ctx.answerCbQuery('Yêu cầu khôi phục này đã hết hạn hoặc đã được xử lý.', { show_alert: true }).catch(() => undefined);
-    await ctx.editMessageReplyMarkup(undefined).catch(() => undefined);
-    return true;
-  }
-
-  _pendingRestore = null;
-
-  if (action === 'cancel') {
-    await ctx.answerCbQuery('Đã hủy khôi phục.').catch(() => undefined);
-    await ctx.editMessageText('Hủy khôi phục topics.json').catch(() => undefined);
-    return true;
-  }
-
-  if (action === 'accept') {
-    const ok = store.restoreFromJson(pending.rawJson);
-    if (!ok) {
-      await ctx.answerCbQuery('❌ Dữ liệu JSON không hợp lệ.', { show_alert: true }).catch(() => undefined);
-      await ctx.editMessageText('❌ Khôi phục thất bại: dữ liệu topics.json không hợp lệ.').catch(() => undefined);
-      return true;
+export function registerTopicsBackupCallbacks(dp: Dispatcher): void {
+  dp.onCallbackQuery(filters.startsWith('topics_restore:'), async (upd) => {
+    if (upd.chat.id !== config.telegram.groupId || !(await isTelegramGroupAdmin(upd.user.id, upd.client))) {
+      await upd.answer({ text: '⛔ Chỉ admin Telegram mới có thể thao tác.', alert: true }).catch(() => undefined);
+      return;
     }
 
-    writeBackupMeta({
-      messageId: pending.fileMessageId,
-      fileName: pending.fileName,
-      phoneLabel: pending.phoneLabel,
-    });
+    const [, action, restoreId] = (upd.dataStr ?? '').split(':');
+    const pending = _pendingRestore;
+    if (!pending || pending.id !== restoreId) {
+      await upd.answer({ text: 'Yêu cầu khôi phục này đã hết hạn hoặc đã được xử lý.', alert: true }).catch(() => undefined);
+      await upd.editMessageWith(m => ({ text: m.textWithEntities })).catch(() => undefined);
+      return;
+    }
 
-    await ctx.answerCbQuery('Đã khôi phục thành công!').catch(() => undefined);
-    await ctx.editMessageText('Đã khôi phục file topics.json thành công!').catch(() => undefined);
-    pending.onRestored?.();
-    return true;
-  }
+    _pendingRestore = null;
 
-  return true;
+    if (action === 'cancel') {
+      await upd.answer({ text: 'Đã hủy khôi phục.' }).catch(() => undefined);
+      await upd.editMessage({ text: 'Hủy khôi phục topics.json' }).catch(() => undefined);
+      return;
+    }
+
+    if (action === 'accept') {
+      const ok = store.restoreFromJson(pending.rawJson);
+      if (!ok) {
+        await upd.answer({ text: '❌ Dữ liệu JSON không hợp lệ.', alert: true }).catch(() => undefined);
+        await upd.editMessage({ text: '❌ Khôi phục thất bại: dữ liệu topics.json không hợp lệ.' }).catch(() => undefined);
+        return;
+      }
+
+      writeBackupMeta({
+        messageId: pending.fileMessageId,
+        fileName: pending.fileName,
+        phoneLabel: pending.phoneLabel,
+      });
+
+      await upd.answer({ text: 'Đã khôi phục thành công!' }).catch(() => undefined);
+      await upd.editMessage({ text: 'Đã khôi phục file topics.json thành công!' }).catch(() => undefined);
+      pending.onRestored?.();
+    }
+  });
 }

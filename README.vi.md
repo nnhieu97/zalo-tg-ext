@@ -19,7 +19,7 @@ English: [README.md](README.md)
 - tin nhắn gửi trong topic Telegram được gửi ngược về đúng DM/nhóm Zalo;
 - reply, reaction, thu hồi, album, file, sticker, GIF, voice, poll, sự kiện nhóm và thao tác admin đều được theo dõi bằng store local;
 - đăng nhập hỗ trợ Zalo Web QR và QR qua PC App API;
-- có thể bật Telegram Local Bot API để xử lý file lớn/local file path ổn định hơn.
+- dùng trực tiếp `mtcute` MTProto cho cả Bot lẫn User-bot (hỗ trợ file tới 2 GB mà không cần Local Bot API server).
 
 Codebase hiện tại được thiết kế cho một account Zalo đang hoạt động. Trạng thái Zalo API, credentials, topic mapping và cache đều là global singleton.
 
@@ -33,7 +33,7 @@ Codebase hiện tại được thiết kế cho một account Zalo đang hoạt 
 - Telegram supergroup đã bật forum topics
 - Bot phải là admin trong group Telegram đó
 - Một account Zalo có thể quét QR
-- Tuỳ chọn: Docker / Docker Compose nếu muốn chạy Telegram Local Bot API
+- `TG_API_ID` & `TG_API_HASH` lấy tại https://my.telegram.org/apps (bắt buộc cho `mtcute`)
 
 ## Chạy nhanh
 
@@ -91,9 +91,11 @@ Các biến `.env` bắt buộc:
 ```env
 TG_TOKEN=123456:telegram-bot-token
 TG_GROUP_ID=-1001234567890
+TG_API_ID=12345678
+TG_API_HASH=0123456789abcdef0123456789abcdef
 ```
 
-Tất cả biến còn lại có thể cấu hình trực tiếp qua bot: chỉ cần điền 2 biến trên,
+Các biến tuỳ chọn còn lại có thể cấu hình trực tiếp qua bot: sau khi điền 4 biến trên,
 gửi `/setup` trong group bridge (chỉ admin) — wizard sẽ hỏi lần lượt từng biến tuỳ chọn,
 dùng nút inline cho biến boolean và nhập tin nhắn cho biến dạng văn bản, sau đó tự ghi
 kết quả vào `.env` (áp dụng bằng `/restart`, dùng Docker thì cập nhật thêm trong compose).
@@ -104,18 +106,15 @@ Copy [.env.example](.env.example) để có template đầy đủ. Bảng config
 | --- | --- | --- | --- |
 | `TG_TOKEN` | bắt buộc | app | Telegram bot token lấy từ @BotFather. |
 | `TG_GROUP_ID` | bắt buộc, ví dụ `-1001234567890` | app | ID Telegram supergroup/forum. Phải là số âm; bot phải là admin và group phải bật Topics. |
-| `DATA_DIR` | `./data` | app | Thư mục lưu topic map, message map, user cache, poll và auto-reply state. |
+| `TG_API_ID` | bắt buộc | app | Telegram API ID cho `mtcute` (Bot + User-bot); lấy tại my.telegram.org. |
+| `TG_API_HASH` | bắt buộc | app | Telegram API hash cho `mtcute` (Bot + User-bot); lấy tại my.telegram.org. |
+| `DATA_DIR` | `./data` | app | Thư mục lưu topic map, message map, user cache, poll, `bot-storage.json`, `user.session` và auto-reply state. |
 | `ZALO_CREDENTIALS_PATH` | `./credentials.json` | app | File credentials Zalo được ghi sau QR login. Không commit file này. |
 | `ZALO_SKIP_MUTED_GROUPS` | `0` | app | `1` bỏ qua hoàn toàn tin từ nhóm Zalo đã mute. |
 | `ZALO_MUTE_SILENT` | `1` | app | `1` mirror thread Zalo đã mute thành tin Telegram silent; `0` luôn notify. |
 | `ZALO_DM_NATIVE_REACTION` | `1` | app | `1` hiển thị cảm xúc Zalo ở DM dạng native reaction trên tin nhắn; `0` luôn dùng reply tổng hợp `❤️ Tên` như nhóm. |
 | `ZALO_EXCLUDE_THREADS` | trống | app | Danh sách thread không mirror, phân tách bằng dấu phẩy: `type:id` (type `0`=DM, `1`=nhóm); id trần được coi là nhóm. Tin nhắn, cảm xúc, thu hồi từ thread bị loại sẽ bị bỏ qua hoàn toàn. |
-| `LOCAL_BOT_API` | `0` | app | `1` gửi request Telegram Bot API qua `TG_LOCAL_SERVER`; `0` dùng official `api.telegram.org`. |
-| `TG_LOCAL_SERVER` | `http://127.0.0.1:8081` | app / Compose override | Endpoint Local Bot API. Chỉ bắt buộc khi `LOCAL_BOT_API=1`; Compose override thành `http://telegram-bot-api:8081`. |
-| `TG_API_ID` | rỗng | Docker Compose | Telegram API ID cho container `telegram-bot-api`; lấy tại my.telegram.org. |
-| `TG_API_HASH` | rỗng | Docker Compose | Telegram API hash cho container `telegram-bot-api`. |
-| `TG_LOCAL_PORT` | `8081` | Docker Compose | Port host expose cho Local Bot API service. |
-| `ZALO_TG_SHARED_TMP_ROOT` | tự động | app | Root temp dùng chung cho file path mà bridge và Local Bot API đều phải thấy. Mặc định là `/tmp` khi bật local mode trên POSIX, còn lại dùng temp của OS. |
+| `ZALO_TG_SHARED_TMP_ROOT` | tự động | app | Tuỳ chọn override thư mục temp cho file tải/convert trung gian (mặc định dùng temp của OS). |
 | `ZALO_TG_RUNNER` | unset | app / Compose | Chỉ set `1` khi có supervisor ngoài restart process theo exit code update/restart. Không set `0`; để unset. |
 | `NODE_ENV` | Docker set `production` | Docker / Node | Runtime mode; thường để Docker quản lý. |
 | `ZALO_TG_TUI` | bật | app | `0` tắt live TUI/dashboard và in log thường. |

@@ -61,6 +61,19 @@ test('tgQueue retries Telegram 429 responses', async () => {
   assert.equal(attempts, 2);
 });
 
+test('tgQueue retries mtcute FLOOD_WAIT errors', async () => {
+  let attempts = 0;
+  const result = await tgQueue(async () => {
+    attempts++;
+    if (attempts === 1) {
+      throw Object.assign(new Error('FLOOD_WAIT_0'), { code: 420, text: 'FLOOD_WAIT', seconds: 0 });
+    }
+    return 'ok';
+  });
+  assert.equal(result, 'ok');
+  assert.equal(attempts, 2);
+});
+
 test('tgQueue retries transient network errors (socket hang up) then succeeds', async () => {
   let attempts = 0;
   const result = await tgQueue(async () => {

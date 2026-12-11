@@ -1,3 +1,4 @@
+import { format } from 'node:util';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
@@ -98,6 +99,7 @@ let renderQueued = false;
 let dashboardTimer: ReturnType<typeof setInterval> | null = null;
 let loadingActive = false;
 let inputActive = false;
+let ctrlCSent = false;
 let scrollOffset = 0;
 let lastActivityHeight = 5;
 let selectionMode = false;
@@ -447,9 +449,14 @@ function setSelectionMode(enabled: boolean): void {
 function handleInput(data: Buffer | string): void {
   const input = data.toString();
   if (input.includes('\x03')) {
-    // Raw mode turns Ctrl+C into a byte instead of a terminal signal. Signal
-    // the whole foreground process group so npm/tsx/run.sh stop with the bot.
-    process.kill(0, 'SIGINT');
+    if (ctrlCSent) return;
+    ctrlCSent = true;
+    if (process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
+      try { process.stdin.setRawMode(false); } catch { /* ignore */ }
+    }
+    // Emit SIGINT inside Node instead of broadcasting SIGINT to the process group
+    // so bash/run.sh waits for graceful cleanup and terminal restoration.
+    process.emit('SIGINT');
     return;
   }
   if (input === 's' || input === 'S') {
@@ -492,6 +499,7 @@ function handleInput(data: Buffer | string): void {
 function setupInteractiveInput(): void {
   if (inputActive || !dashboardActive || !process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function') return;
   inputActive = true;
+  ctrlCSent = false;
   process.stdin.setEncoding('utf8');
   process.stdin.setRawMode(true);
   process.stdin.resume();
@@ -717,8 +725,11 @@ function formatTaggedLog(method: ConsoleMethod, args: unknown[]): void {
   }
   const match = /^\[([^\]]+)]\s*(.*)$/s.exec(first);
   if (!match) {
+    const formatted = args.length > 1 && /%[sdifjoO%]/.test(first)
+      ? format(first, ...args.slice(1))
+      : first;
     if (dashboardActive && canUseDashboard()) {
-      addEvent('APP', first, method === 'error' ? 'error' : method === 'warn' ? 'warn' : 'muted');
+      addEvent('APP', formatted, method === 'error' ? 'error' : method === 'warn' ? 'warn' : 'muted');
     } else nativeConsole[method](...args);
     return;
   }
@@ -774,6 +785,9 @@ export const terminal = {
     state.bridge = 'stopping';
     state.phase = 'SHUTDOWN';
     addEvent('LIFECYCLE', reason, 'warn');
+    if (process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
+      try { process.stdin.setRawMode(false); } catch { /* ignore */ }
+    }
     if (charmTuiActive) {
       sendCharmTui({ type: 'shutdown', reason, state: tuiState() });
       await wait(1100);
@@ -783,6 +797,7 @@ export const terminal = {
       return;
     }
     await playShutdownAnimation(reason);
+    cleanupInteractiveInput();
   },
 };
 

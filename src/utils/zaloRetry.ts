@@ -114,8 +114,10 @@ export async function withZaloRetry<T>(
  * All api.sendMessage / api.uploadAttachment / api.sendVoice / … calls
  * are then automatically retried on transient network errors.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function zaloApiWithRetry(api: any): any {
+export function zaloApiWithRetry<T extends object>(api: T): T {
+  if (typeof api !== 'object' || api === null) {
+    throw new TypeError('zaloApiWithRetry expects a ZaloAPI object; use withZaloRetry(() => ..., label) for thunks');
+  }
   return new Proxy(api as Record<string, unknown>, {
     get(target, prop: string) {
       const orig = target[prop];
@@ -126,5 +128,5 @@ export function zaloApiWithRetry(api: any): any {
           String(prop),
         );
     },
-  });
+  }) as T;
 }
