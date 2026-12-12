@@ -26,7 +26,7 @@ export function escapeHtml(text: string): string {
 
 /**
  * Apply Zalo mention metadata to a plain-text message body, returning an
- * HTML-escaped string with each mention span wrapped in `<b>` tags.
+ * HTML-escaped string with each mention span wrapped in `<i>` tags.
  *
  * @param text     Raw (unescaped) message content.
  * @param mentions Array of {pos, len, type} from TGroupMessage.mentions.
@@ -47,7 +47,7 @@ export function applyMentionsHtml(
     if (m.pos > cursor) result += escapeHtml(text.slice(cursor, m.pos));
     const end = Math.min(m.pos + m.len, text.length);
     const span = text.slice(m.pos, end);
-    result += `<b>${escapeHtml(span)}</b>`;
+    result += `<i>${escapeHtml(span)}</i>`;
     cursor = end;
   }
 
@@ -114,8 +114,8 @@ export function applyZaloMarkupHtml(
       const end = Math.min(mention.pos + mention.len, text.length);
       if (occupied.some(range => mention.pos < range.end && end > range.start)) continue;
       occupied.push({ start: mention.pos, end });
-      addEvent(starts, mention.pos, 'b');
-      addEvent(ends, end, 'b');
+      addEvent(starts, mention.pos, 'i');
+      addEvent(ends, end, 'i');
       if (mention.label) replacements.set(mention.pos, { end, label: mention.label });
     }
   }
@@ -170,24 +170,41 @@ export function applyZaloMarkupHtml(
 
 /**
  * Format a group message as:
- *   <b>SenderName:</b>
+ *   <b><i>SenderName</i>:</b>
  *   content…
  */
 export function formatGroupMsg(senderName: string, content: string): string {
-  return `<b>${escapeHtml(truncate(senderName, 64))}:</b>\n${escapeHtml(truncate(content))}`;
+  return `${groupCaption(senderName)}\n${escapeHtml(truncate(content))}`;
 }
 
 /**
  * Format a group message with pre-escaped HTML body (e.g. when mention spans
- * have already been wrapped in <b> tags).
+ * have already been wrapped in <i> tags).
  */
 export function formatGroupMsgHtml(senderName: string, bodyHtml: string): string {
-  return `<b>${escapeHtml(truncate(senderName, 64))}:</b>\n${bodyHtml}`;
+  return `${groupCaption(senderName)}\n${bodyHtml}`;
 }
 
-/** Caption for group media (just bold sender name). */
+/** Header/caption for group sender name (`<b><i>SenderName</i>:</b>`). */
 export function groupCaption(senderName: string): string {
-  return `<b>${escapeHtml(truncate(senderName, 64))}</b>`;
+  return `<b><i>${escapeHtml(truncate(senderName, 64))}</i>:</b>`;
+}
+
+/** Check if a Zalo message text is a friend-acceptance system notice. */
+export function isZaloFriendSystemNotice(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes('\n')) return false;
+  return /^(?:Bạn vừa kết bạn với .+|(?:Bạn và .+|Các bạn) đã trở thành bạn bè[.!]?)$/i.test(trimmed);
+}
+
+/**
+ * Format a single-line system notice with a leading emoji, italics, and trailing punctuation.
+ */
+export function formatSystemNoticeHtml(icon: string, text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  const withPunctuation = /[.!?…]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+  return `<i>${icon} ${escapeHtml(withPunctuation)}</i>`;
 }
 
 /**

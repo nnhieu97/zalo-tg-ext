@@ -229,6 +229,8 @@ interface UserInfoDetails {
   phoneNumber: string;
   avatarUrl: string;
   isFriend: boolean;
+  hasSentFriendRequest?: boolean;
+  hasReceivedFriendRequest?: boolean;
   isBlocked: boolean;
   genderLabel: string | null;
   birthday: string | null;
@@ -245,10 +247,13 @@ async function fetchUserDetails(
   if (!friendsCache.isFresh() && refreshFriendsCache) {
     await refreshFriendsCache(api).catch(() => undefined);
   }
-  const [userResp, fullAvtResp, onlineResp] = await Promise.all([
+  const [userResp, fullAvtResp, onlineResp, reqStatusResp] = await Promise.all([
     api.getUserInfo(uid).catch(() => null),
     api.getFullAvatar(uid).catch(() => null),
     api.lastOnline(uid).catch(() => null),
+    typeof api.getFriendRequestStatus === 'function'
+      ? api.getFriendRequestStatus(uid).catch(() => null)
+      : Promise.resolve(null),
   ]);
 
   const uidKey = uid.includes('_') ? uid : `${uid}_0`;
@@ -275,7 +280,11 @@ async function fetchUserDetails(
   const contactName = alias || profile?.displayName?.trim() || friend?.displayName || zaloName;
   if (contactName && contactName !== uid) userCache.save(uid, contactName);
 
-  const isFriend = profile?.isFr !== undefined ? profile.isFr === 1 : Boolean(friend);
+  const isFriend = profile?.isFr !== undefined
+    ? profile.isFr === 1
+    : (reqStatusResp?.is_friend === 1 || Boolean(friend));
+  const hasSentFriendRequest = !isFriend && reqStatusResp?.is_requested === 1;
+  const hasReceivedFriendRequest = !isFriend && reqStatusResp?.is_requesting === 1;
   const avatarUrl = fullAvtResp?.full_avatar?.trim() || profile?.avatar?.trim() || '';
   const phoneNumber = profile?.phoneNumber?.trim() || '';
   const lastOnlineLabel = onlineResp?.settings?.show_online_status
@@ -289,6 +298,8 @@ async function fetchUserDetails(
     phoneNumber,
     avatarUrl,
     isFriend,
+    hasSentFriendRequest,
+    hasReceivedFriendRequest,
     isBlocked: profile?.isBlocked === 1,
     genderLabel: formatGender(profile?.gender),
     birthday: profile?.sdob?.trim() || null,
@@ -298,13 +309,20 @@ async function fetchUserDetails(
 }
 
 function buildUserBaseCaption(d: UserInfoDetails): string {
+  const connectionLabel = d.isFriend
+    ? '✅ Bạn bè'
+    : d.hasReceivedFriendRequest
+      ? '📩 Đang chờ được đồng ý kết bạn'
+      : d.hasSentFriendRequest
+        ? '⏳ Đã gửi lời mời kết bạn'
+        : '👋 Người lạ';
   const lines = [
     `👤 <b>${escapeHtml(d.contactName)}</b>`,
     `• Tên Zalo: <b>${escapeHtml(d.zaloName)}</b>`,
     `• Tên danh bạ: <b>${escapeHtml(d.contactName)}</b>`,
     `• Số điện thoại: ${d.phoneNumber ? `<code>${escapeHtml(d.phoneNumber)}</code>` : '<i>Không công khai</i>'}`,
     `• ID: <code>${escapeHtml(d.uid)}</code>`,
-    `• Kết nối: ${d.isFriend ? '✅ Bạn bè' : '👋 Người lạ'}${d.isBlocked ? ' (🚫 Đang chặn)' : ''}`,
+    `• Kết nối: ${connectionLabel}${d.isBlocked ? ' (🚫 Đang chặn)' : ''}`,
   ];
   const extras = [d.genderLabel, d.birthday ? `🎂 ${d.birthday}` : null].filter(Boolean);
   if (extras.length > 0) lines.push(`• Hồ sơ: ${escapeHtml(extras.join(' · '))}`);
@@ -314,22 +332,35 @@ function buildUserBaseCaption(d: UserInfoDetails): string {
 }
 
 export function buildUserMainView(topicId: number, d: UserInfoDetails): InfoView {
-  const friendBtn = d.isFriend
-    ? BotKeyboard.callback('❌ Xóa bạn', `i:df:${topicId}`)
-    : BotKeyboard.callback('➕ Kết bạn', `i:af:${topicId}`);
+  const rows: ReturnType<typeof BotKeyboard.callback>[][] = [
+    [
+      BotKeyboard.callback('📱 QR', `i:qr:${topicId}`),
+      BotKeyboard.callback('👥 Thêm vào nhóm', `i:ag:${topicId}:0`),
+    ],
+  ];
+
+  if (!d.isFriend && d.hasReceivedFriendRequest) {
+    rows.push([BotKeyboard.callback('🗑 Xóa trò chuyện', `i:dc:${topicId}`)]);
+    rows.push([
+      BotKeyboard.callback('✅ Đồng ý kết bạn', `i:afa:${topicId}`),
+      BotKeyboard.callback('❌ Từ chối kết bạn', `i:afr:${topicId}`),
+    ]);
+  } else {
+    const friendBtn = d.isFriend
+      ? BotKeyboard.callback('❌ Xóa bạn', `i:df:${topicId}`)
+      : d.hasSentFriendRequest
+        ? BotKeyboard.callback('❌ Hủy kết bạn', `i:uf:${topicId}`)
+        : BotKeyboard.callback('➕ Kết bạn', `i:af:${topicId}`);
+    rows.push([
+      BotKeyboard.callback('🗑 Xóa trò chuyện', `i:dc:${topicId}`),
+      friendBtn,
+    ]);
+  }
+
+  rows.push([BotKeyboard.callback('❌ Hủy', 'i:x')]);
   return {
     caption: fitCaptionHtml(buildUserBaseCaption(d)),
-    replyMarkup: BotKeyboard.inline([
-      [
-        BotKeyboard.callback('📱 QR', `i:qr:${topicId}`),
-        BotKeyboard.callback('👥 Thêm vào nhóm', `i:ag:${topicId}:0`),
-      ],
-      [
-        BotKeyboard.callback('🗑 Xóa trò chuyện', `i:dc:${topicId}`),
-        friendBtn,
-      ],
-      [BotKeyboard.callback('❌ Hủy', 'i:x')],
-    ]),
+    replyMarkup: BotKeyboard.inline(rows),
   };
 }
 
@@ -1065,7 +1096,12 @@ export function registerInfoCallbacks(
             { replyTo: topicId },
           );
           const refreshed = await fetchUserDetails(api, d.uid, d.contactName);
-          await editSelf(buildUserMainView(topicId, { ...refreshed, isFriend: false }));
+          await editSelf(buildUserMainView(topicId, {
+            ...refreshed,
+            isFriend: false,
+            hasSentFriendRequest: false,
+            hasReceivedFriendRequest: false,
+          }));
           return;
         }
 
@@ -1075,6 +1111,58 @@ export function registerInfoCallbacks(
             'sendFriendRequest',
           );
           await upd.answer({ text: '✅ Đã gửi lời mời kết bạn!' });
+          await editSelf(buildUserMainView(topicId, {
+            ...d,
+            isFriend: false,
+            hasSentFriendRequest: true,
+            hasReceivedFriendRequest: false,
+          }));
+          return;
+        }
+
+        if (action === 'uf') {
+          await withZaloRetry(
+            () => api.undoFriendRequest(d.uid),
+            'undoFriendRequest',
+          );
+          await upd.answer({ text: '🗑 Đã hủy lời mời kết bạn.' });
+          await editSelf(buildUserMainView(topicId, {
+            ...d,
+            isFriend: false,
+            hasSentFriendRequest: false,
+            hasReceivedFriendRequest: false,
+          }));
+          return;
+        }
+
+        if (action === 'afa') {
+          await withZaloRetry(
+            () => api.acceptFriendRequest(d.uid),
+            'acceptFriendRequest',
+          );
+          await deps.refreshFriendsCache(api, true).catch(() => undefined);
+          await upd.answer({ text: '✅ Đã đồng ý kết bạn!' });
+          await editSelf(buildUserMainView(topicId, {
+            ...d,
+            isFriend: true,
+            hasSentFriendRequest: false,
+            hasReceivedFriendRequest: false,
+          }));
+          return;
+        }
+
+        if (action === 'afr') {
+          await withZaloRetry(
+            () => api.rejectFriendRequest(d.uid),
+            'rejectFriendRequest',
+          );
+          await upd.answer({ text: '❌ Đã từ chối lời mời kết bạn.' });
+          await editSelf(buildUserMainView(topicId, {
+            ...d,
+            isFriend: false,
+            hasSentFriendRequest: false,
+            hasReceivedFriendRequest: false,
+          }));
           return;
         }
         return;

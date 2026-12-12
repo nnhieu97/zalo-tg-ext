@@ -3,6 +3,7 @@ import { gzipSync, gunzipSync } from 'zlib';
 import path from 'path';
 import type { FileLocation } from '@mtcute/node';
 import { config } from './config.js';
+import { escapeHtml, truncate } from './utils/format.js';
 
 /**
  * Track Zalo message IDs recently recalled from Telegram side.
@@ -1153,11 +1154,13 @@ export const reactionSummaryStore = {
   buildText(entry: ReactionSummaryEntry): string {
     const parts: string[] = [];
     for (const [emoji, actors] of Object.entries(entry.reactions)) {
+      const safeEmoji = escapeHtml(emoji);
       for (const [name, count] of Object.entries(actors)) {
-        parts.push(count > 1 ? `${emoji} ×${count} ${name}` : `${emoji} ${name}`);
+        const actorHtml = `<b>${escapeHtml(truncate(name, 64))}</b>`;
+        parts.push(count > 1 ? `${safeEmoji} ×${count} ${actorHtml}` : `${safeEmoji} ${actorHtml}`);
       }
     }
-    return parts.join('  ');
+    return parts.length > 0 ? `<i>${parts.join('  ')}</i>` : '';
   },
 };
 

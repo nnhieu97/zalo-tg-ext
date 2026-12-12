@@ -53,7 +53,7 @@ import {
   type WebmStickerResult,
 } from '../utils/media.js';
 import { createSharedTempPath } from '../utils/sharedTemp.js';
-import { applyZaloMarkupHtml, formatGroupMsgHtml, formatGroupMsg, groupCaption, topicName, truncate, escapeHtml } from '../utils/format.js';
+import { applyZaloMarkupHtml, formatGroupMsgHtml, formatGroupMsg, formatSystemNoticeHtml, groupCaption, isZaloFriendSystemNotice, topicName, truncate, escapeHtml } from '../utils/format.js';
 import type { ZaloStyle } from '../utils/format.js';
 import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, tgReactionEchoStore, reactionSummaryStore, reactionEventDedupeStore, aliasCache, friendsCache, recentlyRecalledMsgIds, recallNotifiedStore, type ZaloQuoteData } from '../store.js';
 import { tgQueue } from '../utils/tgQueue.js';
@@ -605,7 +605,7 @@ async function _doCreateTopic(
       localPath = await downloadToTemp(avatarUrl, `avatar_${Date.now()}.jpg`);
       const avatarMsg = await sendPhotoFile(getBotClient(), config.telegram.groupId, localPath, {
         threadId: topicId,
-        caption: `🖼 Ảnh đại diện nhóm <b>${escapeHtml(displayName)}</b>`,
+        caption: `<i>🖼 Ảnh đại diện nhóm <b>${escapeHtml(displayName)}</b>.</i>`,
         wrapSend: botWrap,
       });
       try {
@@ -1199,6 +1199,12 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           ? applyZaloMarkupHtml(safeBody, safeMentions, safeStyles)
           : escapeHtml(safeBody);
 
+        if (type === ThreadType.User && isZaloFriendSystemNotice(safeBody)) {
+          const needsDot = !/[.!?…]$/.test(safeBody.trim());
+          await sendHtmlMessageWithFallback(`<i>🤝 ${bodyHtml}${needsDot ? '.' : ''}</i>`);
+          return;
+        }
+
         // ĐỊNH DẠNG SẠCH: Chỉ tin nhắn nhóm của người khác mới kèm tên sender,
         // DM và tin bạn gửi (isSelf) giữ raw text, không có tiền tố.
         const tgText = isGroupIncoming
@@ -1258,7 +1264,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
               } catch (dlErr) {
                 console.warn('[ZaloHandler] Photo download failed after retries:', dlErr);
                 await sendBotText(
-                  `${groupCaption(buf.senderName)}\n⚠️ <i>Không thể tải ảnh từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
+                  `${isGroupIncoming ? `${groupCaption(buf.senderName)}\n` : ''}<i>⚠️ Không thể tải ảnh từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
                   buf.tgBase,
                 ).catch(notifyErr => console.error('[ZaloHandler] Failed to send photo-download-failure notice:', notifyErr));
                 return;
@@ -1304,7 +1310,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
                 if (downloaded.length === 0) {
                   console.warn(`[ZaloHandler] Album: all ${buf.items.length} photo download(s) failed — notifying user`);
                   await sendBotText(
-                    `${groupCaption(buf.senderName)}\n⚠️ <i>Không thể tải ${buf.items.length} ảnh từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
+                    `${isGroupIncoming ? `${groupCaption(buf.senderName)}\n` : ''}<i>⚠️ Không thể tải ${buf.items.length} ảnh từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
                     buf.tgBase,
                   ).catch(notifyErr => console.error('[ZaloHandler] Failed to send album-download-failure notice:', notifyErr));
                   return;
@@ -1371,7 +1377,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         } catch (dlErr) {
           console.warn('[ZaloHandler] GIF download failed after retries:', dlErr);
           await sendBotText(
-            `${caption}\n⚠️ <i>Không thể tải GIF từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
+            `${caption ? `${caption}\n` : ''}<i>⚠️ Không thể tải GIF từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
             tgBase,
           ).catch(notifyErr => console.error('[ZaloHandler] Failed to send GIF-download-failure notice:', notifyErr));
           return;
@@ -1412,7 +1418,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           console.warn(`[ZaloHandler] ${kind} download failed after retries: ${fileName}`, dlErr);
           const failLabel = isVideo ? 'video' : `file <b>${escapeHtml(fileName)}</b>`;
           await sendBotText(
-            `${caption}\n⚠️ <i>Không thể tải ${failLabel} từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
+            `${caption ? `${caption}\n` : ''}<i>⚠️ Không thể tải ${failLabel} từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
             tgBase,
           ).catch(notifyErr => console.error(`[ZaloHandler] Failed to send ${kind.toLowerCase()}-download-failure notice:`, notifyErr));
           return;
@@ -1448,7 +1454,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         } catch (dlErr) {
           console.warn('[ZaloHandler] Voice download failed after retries:', dlErr);
           await sendBotText(
-            `${caption}\n⚠️ <i>Không thể tải tin nhắn thoại từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
+            `${caption ? `${caption}\n` : ''}<i>⚠️ Không thể tải tin nhắn thoại từ Zalo (lỗi mạng). Vui lòng yêu cầu gửi lại.</i>`,
             tgBase,
           ).catch(notifyErr => console.error('[ZaloHandler] Failed to send voice-download-failure notice:', notifyErr));
           return;
@@ -1478,7 +1484,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
 
         const sendPlaceholder = async (reason: string): Promise<void> => {
           const sent = await sendBotText(
-            `${groupCaption(bridgeSenderName)}\n🧩 <i>Sticker Zalo #${stickerId}</i>`,
+            `${isGroupIncoming ? `${groupCaption(bridgeSenderName)}\n` : ''}<i>🧩 Sticker Zalo #${stickerId}.</i>`,
             tgBase,
           );
           saveTgMapping(sent);
@@ -1486,10 +1492,10 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         };
 
         // Group incoming stickers use a 2-message format sent back-to-back:
-        //   1) "<b>SenderName:</b>" (carries replyTo quote if any, sent silently)
+        //   1) "<b><i>SenderName</i>:</b>" (carries replyTo quote if any, sent silently)
         //   2) Native Sticker (or MP4 Animation fallback)
         const groupHeaderHtml = isGroupIncoming
-          ? `<b>${escapeHtml(truncate(bridgeSenderName, 64))}:</b>`
+          ? groupCaption(bridgeSenderName)
           : undefined;
         const stickerMsgBase: TgSendOptions = {
           threadId: topicId,
@@ -1817,7 +1823,9 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           console.log(
             `[Zalo→TG] Call (${callEvent.kind}, isSelf=${msg.isSelf}, outgoing=${callEvent.isOutgoing}, video=${callEvent.isVideo}, duration=${callEvent.durationSec ?? 'n/a'}, reason=${callEvent.reason ?? 'n/a'}): action=${media.action ?? ''} params=${typeof media.params === 'string' ? media.params : JSON.stringify(media.params ?? '')}`,
           );
-          const body = escapeHtml(formatZaloCallText(callEvent));
+          const callText = formatZaloCallText(callEvent);
+          const safeCallText = /[.!?…]$/.test(callText) ? callText : `${callText}.`;
+          const body = `<i>${escapeHtml(safeCallText)}</i>`;
           const callHtml = (isGroupIncoming && !callEvent.isOutgoing)
             ? formatGroupMsgHtml(bridgeSenderName, body)
             : body;
@@ -1842,6 +1850,10 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           || (typeof rawMedia['desc'] === 'string' ? rawMedia['desc'] : '')
           || href;
         if (!href) {
+          if (type === ThreadType.User && title && isZaloFriendSystemNotice(title)) {
+            await sendHtmlMessageWithFallback(formatSystemNoticeHtml('🤝', title));
+            return;
+          }
           console.warn('[ZaloHandler] Link: no URL found in content:', JSON.stringify(rawMedia));
           return;
         }
@@ -1914,8 +1926,10 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           'zinstant.invoice':  '🧾',
           'zinstant.qr':       '📷',
         };
-        const icon = ACTION_ICONS[media.action ?? ''] ?? '📋';
-        const body = `${icon} ${escapeHtml(label)}`;
+        const icon = isZaloFriendSystemNotice(label)
+          ? '🤝'
+          : (ACTION_ICONS[media.action ?? ''] ?? '📋');
+        const body = formatSystemNoticeHtml(icon, label);
         const text = isGroupIncoming ? `${groupCaption(bridgeSenderName)}\n${body}` : body;
         await sendHtmlMessageWithFallback(text);
         return;
@@ -1944,7 +1958,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           );
           // Send sender name as a follow-up caption in group chats since sendLocation has no HTML caption
           if (isGroupIncoming) {
-            await sendBotText(`${groupCaption(bridgeSenderName)}📍 ${escapeHtml(locTitle || 'Vị trí')}`, tgBase);
+            await sendBotText(`${groupCaption(bridgeSenderName)}\n📍 ${escapeHtml(locTitle || 'Vị trí')}`, tgBase);
           }
           saveTgMapping(sent);
         } else {
@@ -1998,7 +2012,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           if (options.length < 2) {
             // Can't create TG poll with < 2 options, send as text
             const text = type === ThreadType.Group
-              ? `${groupCaption(bridgeSenderName)}📊 <b>${escapeHtml(question)}</b>\n<i>Cuộc bình chọn mới (${options.length} lựa chọn)</i>`
+              ? `${groupCaption(bridgeSenderName)}\n📊 <b>${escapeHtml(question)}</b>\n<i>Cuộc bình chọn mới (${options.length} lựa chọn)</i>`
               : `📊 <b>${escapeHtml(question)}</b>`;
             const sent = await sendBotText(text, tgBase);
             saveTgMapping(sent);
@@ -2121,9 +2135,14 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
 
         const lines: string[] = [];
         if (isGroupIncoming) lines.push(groupCaption(bridgeSenderName));
-        lines.push(`🎂 <b>${escapeHtml(ecardTitle)}</b>`);
-        if (ecardDesc && ecardDesc !== ecardTitle) lines.push(escapeHtml(ecardDesc));
-        if (ecardNotify) lines.push(`<i>${escapeHtml(ecardNotify)}</i>`);
+        if (type === ThreadType.User && isZaloFriendSystemNotice(ecardTitle)) {
+          lines.push(formatSystemNoticeHtml('🤝', ecardTitle));
+          if (ecardDesc && ecardDesc !== ecardTitle) lines.push(`<i>${escapeHtml(ecardDesc)}</i>`);
+        } else {
+          lines.push(`🎂 <b>${escapeHtml(ecardTitle)}</b>`);
+          if (ecardDesc && ecardDesc !== ecardTitle) lines.push(escapeHtml(ecardDesc));
+          if (ecardNotify) lines.push(`<i>${escapeHtml(ecardNotify)}</i>`);
+        }
         const ecardCaption = lines.join('\n');
 
         // Telegram photo captions stop at 1024 characters; longer reminders go out as text.
@@ -2216,9 +2235,10 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       }
 
       console.log(`[ZaloHandler] Unhandled msgType="${msgType}" content:`, JSON.stringify(msg.data.content));
+      const fallbackBody = `<i>📄 [${escapeHtml(msgType)}].</i>`;
       const fallback = isGroupIncoming
-        ? `${groupCaption(bridgeSenderName)}\n<i>[${escapeHtml(msgType)}]</i>`
-        : `<i>[${escapeHtml(msgType)}]</i>`;
+        ? `${groupCaption(bridgeSenderName)}\n${fallbackBody}`
+        : fallbackBody;
       await sendHtmlMessageWithFallback(fallback);
     } catch (err) {
       // If the TG topic was deleted, clear the stale mapping so the next message
@@ -2236,7 +2256,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         const staleTopicId = store.getTopicByZalo(msg.threadId, msg.type as 0 | 1);
         if (staleTopicId !== undefined) {
           await sendBotText(
-            '⚠️ <i>Không thể tải media từ Zalo (lỗi mạng tạm thời). Vui lòng yêu cầu người gửi chia sẻ lại.</i>',
+            '<i>⚠️ Không thể tải media từ Zalo (lỗi mạng tạm thời). Vui lòng yêu cầu người gửi chia sẻ lại.</i>',
             { threadId: staleTopicId },
           ).catch(notifyErr => console.error('[ZaloHandler] Failed to send media-download-failure notice:', notifyErr));
         }
@@ -2653,7 +2673,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
             displayName = profile?.displayName?.trim() || profile?.zaloName?.trim() || uid;
           } catch { /* ignore */ }
 
-          const text = `🔔 <b>${escapeHtml(displayName)}</b> (<code>${uid}</code>) muốn tham gia nhóm.\n\nTổng đang chờ duyệt: ${totalPending}`;
+          const text = `<i>🔔 <b>${escapeHtml(displayName)}</b> (<code>${escapeHtml(uid)}</code>) muốn tham gia nhóm.\n\nTổng đang chờ duyệt: ${totalPending}.</i>`;
           await sendBotText(text, {
             threadId: topicId,
             replyMarkup: BotKeyboard.inline([[
@@ -2806,7 +2826,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       const msgText = data?.message?.trim();
 
       await sendBotText(
-        `👤 <b>${escapeHtml(displayName)}</b> muốn kết bạn với bạn qua Zalo!${msgText ? `\n💬 <i>${escapeHtml(msgText)}</i>` : ''}`,
+        `<i>👤 <b>${escapeHtml(displayName)}</b> muốn kết bạn với bạn qua Zalo!${msgText ? `\n💬 "${escapeHtml(msgText)}"` : ''}</i>`,
         {
           replyMarkup: BotKeyboard.inline([[
             BotKeyboard.callback('✅ Chấp nhận', `fr:accept:${fromUid}`),

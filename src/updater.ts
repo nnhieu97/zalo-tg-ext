@@ -83,24 +83,24 @@ export function registerUpdaterCallbacks(dp: Dispatcher): void {
 
     try {
       await upd.answer({ text: '⏳ Đang cập nhật...' }).catch(() => undefined);
-      await editStatus('⏳ <b>Đang cập nhật...</b>\n\ngit pull...');
+      await editStatus('<i>⏳ <b>Đang cập nhật...</b>\n\ngit pull...</i>');
 
       const branch = getTargetBranch();
       execSync(`git pull --rebase --autostash origin ${branch}`, { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 120_000 });
-      await editStatus('⏳ <b>Đang cập nhật...</b>\n\n✅ git pull\nnpm install...');
+      await editStatus('<i>⏳ <b>Đang cập nhật...</b>\n\n✅ git pull\nnpm install...</i>');
 
       execSync('npm install', { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 180_000 });
-      await editStatus('⏳ <b>Đang cập nhật...</b>\n\n✅ git pull\n✅ npm install\nnpm run build...');
+      await editStatus('<i>⏳ <b>Đang cập nhật...</b>\n\n✅ git pull\n✅ npm install\nnpm run build...</i>');
 
       execSync('npm run build', { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 120_000 });
 
       if (process.env.ZALO_TG_RUNNER) {
-        await editStatus('✅ <b>Cập nhật thành công!</b>\nĐang khởi động lại...');
+        await editStatus('<i>✅ <b>Cập nhật thành công!</b>\nĐang khởi động lại...</i>');
         console.log('[Updater] Update complete — restarting via exit code 42');
         setTimeout(() => { void requestShutdown('Update installed', 42); }, 500);
       } else {
         await editStatus(
-          '✅ <b>Cập nhật thành công!</b>\nChạy <code>./run.sh</code> thay vì <code>npm start</code> để tự động restart.\nHoặc khởi động lại thủ công.',
+          '<i>✅ <b>Cập nhật thành công!</b>\nChạy <code>./run.sh</code> thay vì <code>npm start</code> để tự động restart.\nHoặc khởi động lại thủ công.</i>',
         );
         console.log('[Updater] Update complete — restart manually (run.sh not detected)');
         _isUpdating = false;
@@ -108,7 +108,7 @@ export function registerUpdaterCallbacks(dp: Dispatcher): void {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error('[Updater] Update failed:', msg);
-      await editStatus(`❌ <b>Cập nhật thất bại</b>\n<code>${escapeHtml(msg)}</code>`);
+      await editStatus(`<i>❌ <b>Cập nhật thất bại.</b>\n<code>${escapeHtml(msg)}</code></i>`);
       _isUpdating = false;
     }
   });

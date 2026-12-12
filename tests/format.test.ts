@@ -6,7 +6,9 @@ import {
   escapeHtml,
   formatGroupMsg,
   formatGroupMsgHtml,
+  formatSystemNoticeHtml,
   groupCaption,
+  isZaloFriendSystemNotice,
   topicName,
   truncate,
 } from '../src/utils/format.js';
@@ -60,7 +62,7 @@ test('applyMentionsHtml sorts mentions and escapes text', () => {
       { pos: 10, len: 2, type: 0 },
       { pos: 3, len: 4, type: 0 },
     ]),
-    'Hi <b>&lt;An&gt;</b> &amp; <b>Bo</b>',
+    'Hi <i>&lt;An&gt;</i> &amp; <i>Bo</i>',
   );
 });
 
@@ -72,7 +74,7 @@ test('applyMentionsHtml ignores empty, overlapping and out-of-range spans', () =
       { pos: 9, len: 1, type: 0 },
       { pos: 5, len: 0, type: 0 },
     ]),
-    'a<b>bcd</b>ef',
+    'a<i>bcd</i>ef',
   );
 });
 
@@ -103,11 +105,19 @@ test('applyZaloMarkupHtml safely replaces mention labels', () => {
   const html = applyZaloMarkupHtml(
     'hello @old!',
     [{ pos: 6, len: 4, type: 0, label: '<New & Name>' }],
-    [{ start: 0, len: 11, st: 'i' }],
+    [{ start: 0, len: 11, st: 'b' }],
   );
   assertStrictlyNestedHtml(html);
   assert.equal(stripSupportedTags(html), 'hello &lt;New &amp; Name&gt;!');
-  assert.match(html, /<b><i>&lt;New &amp; Name&gt;<\/i><\/b>|<i><b>&lt;New &amp; Name&gt;<\/b><\/i>/);
+  assert.equal(html, '<b>hello <i>&lt;New &amp; Name&gt;</i>!</b>');
+
+  const mergedItalic = applyZaloMarkupHtml(
+    'hello @old!',
+    [{ pos: 6, len: 4, type: 0, label: '<New & Name>' }],
+    [{ start: 0, len: 11, st: 'i' }],
+  );
+  assertStrictlyNestedHtml(mergedItalic);
+  assert.equal(mergedItalic, '<i>hello &lt;New &amp; Name&gt;!</i>');
 });
 
 test('applyZaloMarkupHtml ignores overlapping mention replacements', () => {
@@ -115,14 +125,14 @@ test('applyZaloMarkupHtml ignores overlapping mention replacements', () => {
     { pos: 1, len: 4, type: 0, label: 'ONE' },
     { pos: 2, len: 2, type: 0, label: 'TWO' },
   ]);
-  assert.equal(html, 'a<b>ONE</b>f');
+  assert.equal(html, 'a<i>ONE</i>f');
   assertStrictlyNestedHtml(html);
 });
 
 test('group formatting escapes sender and content independently', () => {
-  assert.equal(formatGroupMsg('<A>', 'x&y'), '<b>&lt;A&gt;:</b>\nx&amp;y');
-  assert.equal(formatGroupMsgHtml('<A>', '<i>x</i>'), '<b>&lt;A&gt;:</b>\n<i>x</i>');
-  assert.equal(groupCaption('<A>'), '<b>&lt;A&gt;</b>');
+  assert.equal(formatGroupMsg('<A>', 'x&y'), '<b><i>&lt;A&gt;</i>:</b>\nx&amp;y');
+  assert.equal(formatGroupMsgHtml('<A>', '<i>x</i>'), '<b><i>&lt;A&gt;</i>:</b>\n<i>x</i>');
+  assert.equal(groupCaption('<A>'), '<b><i>&lt;A&gt;</i>:</b>');
 });
 
 test('topicName uses the correct prefix and never breaks a grapheme at 128 chars', () => {
@@ -132,4 +142,20 @@ test('topicName uses the correct prefix and never breaks a grapheme at 128 chars
   const segments = Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(name));
   assert.equal(segments.length, 128);
   assert.equal(name.includes('\uFFFD'), false);
+});
+
+test('isZaloFriendSystemNotice and formatSystemNoticeHtml format friend-accepted notices', () => {
+  assert.equal(isZaloFriendSystemNotice('Bạn vừa kết bạn với Nguyễn Văn A'), true);
+  assert.equal(isZaloFriendSystemNotice('Các bạn đã trở thành bạn bè'), true);
+  assert.equal(isZaloFriendSystemNotice('Bạn và An đã trở thành bạn bè!'), true);
+  assert.equal(isZaloFriendSystemNotice('Hôm nay Bạn vừa kết bạn với ai đó à?'), false);
+  assert.equal(isZaloFriendSystemNotice('Bạn vừa kết bạn với A\nDòng 2'), false);
+  assert.equal(
+    formatSystemNoticeHtml('🤝', 'Bạn vừa kết bạn với <An & Bo>'),
+    '<i>🤝 Bạn vừa kết bạn với &lt;An &amp; Bo&gt;.</i>',
+  );
+  assert.equal(
+    formatSystemNoticeHtml('🤝', 'Bạn vừa kết bạn với An.'),
+    '<i>🤝 Bạn vừa kết bạn với An.</i>',
+  );
 });

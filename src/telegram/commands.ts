@@ -31,6 +31,7 @@ import { triggerUpdateCheck } from '../updater.js';
 import { startSetupWizard, hasActiveSetup } from './setupWizard.js';
 import { registerInfoCommand } from './infoPanel.js';
 import { getBotClient, isTelegramGroupAdmin } from './botClient.js';
+import { toMtcuteHtml } from './html.js';
 import { uploadLocalFile } from './mediaSender.js';
 import { getUserSelfId } from './userClient.js';
 import {
@@ -88,7 +89,7 @@ async function sendQrPhoto(
       {
         type: 'photo',
         file: uploaded,
-        caption: '📱 Mở ứng dụng Zalo → Cài đặt → Quét mã QR để đăng nhập.',
+        caption: toMtcuteHtml('<i>📱 Mở ứng dụng Zalo → Cài đặt → Quét mã QR để đăng nhập.</i>'),
       },
       {
         ...(threadId ? { replyTo: threadId } : {}),
@@ -272,7 +273,7 @@ export async function getFriendRequestsMessage(page = 0): Promise<FriendRequests
 
   if (received.length === 0 && sentList.length === 0) {
     return {
-      text: '📭 Không có lời mời kết bạn nào đang chờ (hoặc cần đăng nhập bằng <code>/loginapp</code> để lấy danh sách đầy đủ).',
+      text: '<i>📭 Không có lời mời kết bạn nào đang chờ (hoặc cần đăng nhập bằng <code>/loginapp</code> để lấy danh sách đầy đủ).</i>',
     };
   }
 
@@ -705,7 +706,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
       userCache.save(uid, name);
       await sendBotHtml(
         config.telegram.groupId,
-        `👤 Tìm thấy: <b>${escapeHtml(name)}</b> (<code>${escapeHtml(uid)}</code>)`,
+        `<i>👤 Tìm thấy: <b>${escapeHtml(name)}</b> (<code>${escapeHtml(uid)}</code>).</i>`,
         {
           replyTo: topicId,
           replyMarkup: BotKeyboard.inline([[

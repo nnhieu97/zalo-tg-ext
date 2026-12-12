@@ -127,4 +127,32 @@ test('buildUserMainView reflects friend status in both caption and inline button
     .map((b) => b.text);
   assert.ok(strangerButtons.includes('➕ Kết bạn'));
   assert.ok(!strangerButtons.includes('❌ Xóa bạn'));
+  assert.ok(!strangerButtons.includes('❌ Hủy kết bạn'));
+
+  const sentRequestView = buildUserMainView(10, {
+    ...baseUser,
+    isFriend: false,
+    hasSentFriendRequest: true,
+  });
+  assert.ok(sentRequestView.caption.includes('Đã gửi lời mời kết bạn'));
+  assert.ok(!sentRequestView.caption.includes('Người lạ'));
+  const sentRequestButtons = (sentRequestView.replyMarkup as { buttons: Array<Array<{ text: string; data?: unknown }>> }).buttons
+    .flat();
+  assert.ok(sentRequestButtons.some((b) => b.text === '❌ Hủy kết bạn'));
+  assert.ok(!sentRequestButtons.some((b) => b.text === '➕ Kết bạn'));
+
+  const receivedRequestView = buildUserMainView(10, {
+    ...baseUser,
+    isFriend: false,
+    hasReceivedFriendRequest: true,
+  });
+  assert.ok(receivedRequestView.caption.includes('Đang chờ được đồng ý kết bạn'));
+  assert.ok(!receivedRequestView.caption.includes('Người lạ'));
+  const receivedRequestButtons = (receivedRequestView.replyMarkup as { buttons: Array<Array<{ text: string }>> }).buttons
+    .flat()
+    .map((b) => b.text);
+  assert.ok(receivedRequestButtons.includes('✅ Đồng ý kết bạn'));
+  assert.ok(receivedRequestButtons.includes('❌ Từ chối kết bạn'));
+  assert.ok(!receivedRequestButtons.includes('➕ Kết bạn'));
+  assert.ok(!receivedRequestButtons.includes('❌ Hủy kết bạn'));
 });

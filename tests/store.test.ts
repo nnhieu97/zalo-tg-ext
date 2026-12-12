@@ -274,7 +274,7 @@ test('reactionSummaryStore counts repeated same-emoji reactions per actor', () =
   reactionSummaryStore.upsert(9402, '❤️', 'Alice');
   reactionSummaryStore.upsert(9402, '❤️', 'Alice');
   reactionSummaryStore.upsert(9402, '👍', 'Alice');
-  assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×3 Alice  👍 Alice');
+  assert.equal(reactionSummaryStore.buildText(entry), '<i>❤️ ×3 <b>Alice</b>  👍 <b>Alice</b></i>');
 });
 
 test('recallNotifiedStore suppresses duplicate recall notifications and allows re-mark after unmark', () => {
@@ -290,7 +290,7 @@ test('reactionSummaryStore does not duplicate the same actor per emoji', () => {
   const entry = reactionSummaryStore.upsert(9401, '❤️', 'Alice');
   reactionSummaryStore.upsert(9401, '❤️', 'Alice');
   reactionSummaryStore.upsert(9401, '👍', 'Bob');
-  assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×2 Alice  👍 Bob');
+  assert.equal(reactionSummaryStore.buildText(entry), '<i>❤️ ×2 <b>Alice</b>  👍 <b>Bob</b></i>');
 });
 
 test('reactionSummaryStore removes actor reactions cleanly by name or UID', () => {
@@ -298,20 +298,26 @@ test('reactionSummaryStore removes actor reactions cleanly by name or UID', () =
   reactionSummaryStore.upsert(9403, '❤️', 'Xumi', 'u-xumi');
   reactionSummaryStore.upsert(9403, '❤️', 'Ngọc Hiếu', 'u-hieu');
   reactionSummaryStore.upsert(9403, '❤️', 'Ngọc Hiếu', 'u-hieu');
-  assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×2 Xumi  ❤️ ×2 Ngọc Hiếu');
+  assert.equal(reactionSummaryStore.buildText(entry), '<i>❤️ ×2 <b>Xumi</b>  ❤️ ×2 <b>Ngọc Hiếu</b></i>');
 
   // Remove Ngọc Hiếu even if display name resolved differently later, via actorUid
   reactionSummaryStore.removeActor(9403, 'Bạn', 'u-hieu');
-  assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×2 Xumi');
+  assert.equal(reactionSummaryStore.buildText(entry), '<i>❤️ ×2 <b>Xumi</b></i>');
 
   // Re-adding starts from ×1 instead of stacking onto the removed count
   reactionSummaryStore.upsert(9403, '❤️', 'Ngọc Hiếu', 'u-hieu');
-  assert.equal(reactionSummaryStore.buildText(entry), '❤️ ×2 Xumi  ❤️ Ngọc Hiếu');
+  assert.equal(reactionSummaryStore.buildText(entry), '<i>❤️ ×2 <b>Xumi</b>  ❤️ <b>Ngọc Hiếu</b></i>');
 
   // Removing every actor yields empty summary text
   reactionSummaryStore.removeActor(9403, 'Xumi', 'u-xumi');
   reactionSummaryStore.removeActor(9403, 'Ngọc Hiếu', 'u-hieu');
   assert.equal(reactionSummaryStore.buildText(entry), '');
+});
+
+test('reactionSummaryStore escapes HTML special characters in actor names', () => {
+  const entry = reactionSummaryStore.upsert(9404, '❤️', '<Alice & Bob>');
+  assert.equal(reactionSummaryStore.buildText(entry), '<i>❤️ <b>&lt;Alice &amp; Bob&gt;</b></i>');
+  reactionSummaryStore.clear(9404);
 });
 
 test('pollStore removes stale Telegram and UUID indexes when a poll is replaced', () => {
