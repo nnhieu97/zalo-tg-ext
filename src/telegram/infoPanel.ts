@@ -15,7 +15,7 @@ import {
 } from '../store.js';
 import { appGetGroupInfo, appGetGroupMembersInfo } from '../zalo/appApi.js';
 import { refreshGroupsIncremental, upsertGroupFromInfo } from '../zalo/directorySync.js';
-import { escapeHtml } from '../utils/format.js';
+import { escapeHtml, truncate } from '../utils/format.js';
 import { cleanTemp, downloadToTemp } from '../utils/media.js';
 import { tgQueue } from '../utils/tgQueue.js';
 import { withZaloRetry } from '../utils/zaloRetry.js';
@@ -215,8 +215,7 @@ function formatLastOnline(ts?: number): string | null {
 
 function safeButtonLabel(text: string, suffix = ''): string {
   const maxBase = Math.max(8, 34 - suffix.length);
-  const trimmed = text.length > maxBase ? `${text.slice(0, maxBase - 1)}…` : text;
-  return `${trimmed}${suffix}`;
+  return `${truncate(text, maxBase)}${suffix}`;
 }
 
 // ── User (1-1) data & view builders ───────────────────────────────────────────

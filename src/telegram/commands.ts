@@ -25,12 +25,13 @@ import {
   appGetSentFriendRequests,
   invalidateAppSession,
 } from '../zalo/appApi.js';
-import { escapeHtml } from '../utils/format.js';
+import { escapeHtml, truncate } from '../utils/format.js';
 import { withZaloRetry } from '../utils/zaloRetry.js';
 import { tgQueue } from '../utils/tgQueue.js';
 import { triggerUpdateCheck } from '../updater.js';
 import { startSetupWizard, hasActiveSetup } from './setupWizard.js';
-import { registerInfoCommand } from './infoPanel.js';
+import { buildPaginationRow, registerInfoCommand } from './infoPanel.js';
+import { createSearchSession, renderSearchPage } from './searchView.js';
 import { getBotClient, isTelegramGroupAdmin } from './botClient.js';
 import { toMtcuteHtml } from './html.js';
 import { uploadLocalFile } from './mediaSender.js';
@@ -208,17 +209,12 @@ export interface FriendRequestsView {
 
 const FRQ_PAGE_SIZE = 5;
 
-/** Build paginated friend-requests message HTML & inline action buttons. */
-export async function getFriendRequestsMessage(page = 0): Promise<FriendRequestsView> {
-  const [received, sentRaw] = await Promise.all([
-    appGetReceivedFriendRequests(200, 0).catch(() => [] as any[]),
-    appGetSentFriendRequests(200, 0).catch(() => ({} as Record<string, any>)),
-  ]);
-
-  const sentList = Array.isArray(sentRaw)
-    ? sentRaw
-    : Object.entries(sentRaw ?? {}).map(([uid, info]) => ({ userId: uid, ...(info as object) }));
-
+/** Render one page of friend requests using shared pagination and cancel controls. */
+export function buildFriendRequestsView(
+  received: ReadonlyArray<Record<string, any>>,
+  sentList: ReadonlyArray<Record<string, any>>,
+  page = 0,
+): FriendRequestsView {
   if (received.length === 0 && sentList.length === 0) {
     return {
       text: '<i>📭 Không có lời mời kết bạn nào đang chờ (hoặc cần đăng nhập bằng <code>/loginapp</code> để lấy danh sách đầy đủ).</i>',
@@ -232,7 +228,7 @@ export async function getFriendRequestsMessage(page = 0): Promise<FriendRequests
 
   const rows: ReturnType<typeof BotKeyboard.callback>[][] = [];
   const totalPages = Math.max(1, Math.ceil(Math.max(received.length, sentList.length) / FRQ_PAGE_SIZE));
-  const safePage = Math.max(0, Math.min(page, totalPages - 1));
+  const safePage = Math.max(0, Math.min(Math.trunc(page), totalPages - 1));
   const start = safePage * FRQ_PAGE_SIZE;
 
   const recSlice = received.slice(start, start + FRQ_PAGE_SIZE);
@@ -240,12 +236,13 @@ export async function getFriendRequestsMessage(page = 0): Promise<FriendRequests
     lines.push('📥 <b>Đã nhận:</b>');
     for (const r of recSlice) {
       const uid = String(r.userId ?? r.uid ?? '');
-      const name = escapeHtml(String(r.displayName ?? r.zaloName ?? uid));
+      const rawName = String(r.displayName ?? r.zaloName ?? uid).trim();
+      const name = escapeHtml(rawName);
       const msg = r.message ? ` — "${escapeHtml(String(r.message))}"` : '';
       lines.push(`• <b>${name}</b> (<code>${escapeHtml(uid)}</code>)${msg}`);
       if (uid) {
         rows.push([
-          BotKeyboard.callback(`✅ Đồng ý (${String(r.displayName ?? uid).slice(0, 14)})`, `afr:${uid}`),
+          BotKeyboard.callback(`✅ Đồng ý (${truncate(rawName, 14)})`, `afr:${uid}`),
           BotKeyboard.callback('❌ Từ chối', `afr:reject:${uid}`),
         ]);
       }
@@ -257,27 +254,38 @@ export async function getFriendRequestsMessage(page = 0): Promise<FriendRequests
   if (sentSlice.length > 0) {
     lines.push('📤 <b>Đã gửi:</b>');
     for (const s of sentSlice) {
-      const uid = String((s as any).userId ?? (s as any).uid ?? '');
-      const name = escapeHtml(String((s as any).displayName ?? (s as any).zaloName ?? uid));
+      const uid = String(s.userId ?? s.uid ?? '');
+      const rawName = String(s.displayName ?? s.zaloName ?? uid).trim();
+      const name = escapeHtml(rawName);
       lines.push(`• <b>${name}</b> (<code>${escapeHtml(uid)}</code>)`);
       if (uid) {
-        rows.push([BotKeyboard.callback(`🗑 Thu hồi (${String((s as any).displayName ?? uid).slice(0, 18)})`, `ufr:${uid}`)]);
+        rows.push([BotKeyboard.callback(`🗑 Thu hồi (${truncate(rawName, 18)})`, `ufr:${uid}`)]);
       }
     }
   }
 
-  if (totalPages > 1) {
-    const nav: ReturnType<typeof BotKeyboard.callback>[] = [];
-    if (safePage > 0) nav.push(BotKeyboard.callback('⬅️ Trước', `frq_pg:${safePage - 1}`));
-    nav.push(BotKeyboard.callback(`${safePage + 1}/${totalPages}`, `frq_pg:${safePage}`));
-    if (safePage + 1 < totalPages) nav.push(BotKeyboard.callback('Sau ➡️', `frq_pg:${safePage + 1}`));
-    rows.push(nav);
-  }
+  const navRow = buildPaginationRow(safePage, totalPages, (p) => `frq_pg:${p}`);
+  if (navRow.length > 0) rows.push(navRow);
+  rows.push([BotKeyboard.callback('❌ Hủy', 'frq_x')]);
 
   return {
     text: lines.join('\n'),
-    ...(rows.length > 0 ? { replyMarkup: BotKeyboard.inline(rows) } : {}),
+    replyMarkup: BotKeyboard.inline(rows),
   };
+}
+
+/** Build paginated friend-requests message HTML & inline action buttons. */
+export async function getFriendRequestsMessage(page = 0): Promise<FriendRequestsView> {
+  const [received, sentRaw] = await Promise.all([
+    appGetReceivedFriendRequests(200, 0).catch(() => [] as any[]),
+    appGetSentFriendRequests(200, 0).catch(() => ({} as Record<string, any>)),
+  ]);
+
+  const sentList = Array.isArray(sentRaw)
+    ? sentRaw
+    : Object.entries(sentRaw ?? {}).map(([uid, info]) => ({ userId: uid, ...(info as object) }));
+
+  return buildFriendRequestsView(received, sentList, page);
 }
 
 /** Register all Telegram slash commands on the mtcute Dispatcher. */
@@ -560,10 +568,10 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
       await refreshGroupsIncremental(state.currentApi, { forceFull: false, pruneTopics: false });
     }
 
-    const friends = friendsCache.search(query, 8);
-    const groups = groupsCache.search(query, 8);
+    const friends = friendsCache.search(query, Number.MAX_SAFE_INTEGER);
+    const groups = groupsCache.search(query, Number.MAX_SAFE_INTEGER);
     const phone = normalizePhoneSearchQuery(query);
-    let directUser: { uid: string; display_name?: string; zalo_name?: string; via: 'phone' | 'username' } | null = null;
+    const users = [...friends];
 
     if (state.currentApi) {
       try {
@@ -571,60 +579,31 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
           ? await state.currentApi.findUser(phone)
           : (!/\s/.test(query) ? await state.currentApi.findUserByUsername(query.replace(/^@/, '')) : null);
         if (res?.uid) {
-          userCache.save(String(res.uid), res.display_name || res.zalo_name || query);
-          directUser = { ...res, uid: String(res.uid), via: phone ? 'phone' : 'username' };
+          const uid = String(res.uid);
+          const displayName = res.display_name || res.zalo_name || phone || query;
+          userCache.save(uid, displayName);
+          if (!users.some((f) => f.userId === uid)) {
+            users.unshift({ userId: uid, displayName });
+          }
         }
       } catch { /* ignore not found */ }
     }
 
-    const lines: string[] = [`🔍 <b>Kết quả tìm kiếm cho</b> "<i>${escapeHtml(query)}</i>":`];
-    const rows: Parameters<typeof BotKeyboard.inline>[0] = [];
-
-    if (directUser) {
-      const pname = directUser.display_name || directUser.zalo_name || phone || query;
-      const label = directUser.via === 'phone' ? '📱 <b>Tìm theo SĐT:</b>' : '🔎 <b>Tìm theo username:</b>';
-      const existingTopic = store.getTopicByZalo(directUser.uid, ThreadType.User);
-      lines.push('', `${label} ${escapeHtml(pname)} (<code>${escapeHtml(directUser.uid)}</code>)`);
-      rows.push([
-        existingTopic !== undefined
-          ? BotKeyboard.url(`💬 Nhắn ${pname.slice(0, 14)} ✅`, buildTopicUrl(existingTopic))
-          : BotKeyboard.callback(`💬 Nhắn ${pname.slice(0, 14)}`, `sc:${directUser.uid}`),
-        BotKeyboard.callback('➕ Kết bạn', `af:${directUser.uid}`),
-      ]);
-    }
-    if (friends.length > 0) {
-      lines.push('', `👤 <b>Bạn bè (${friends.length}):</b>`);
-      for (const f of friends) {
-        const existingTopic = store.getTopicByZalo(f.userId, ThreadType.User);
-        lines.push(`• ${escapeHtml(f.displayName)} (<code>${escapeHtml(f.userId)}</code>)`);
-        rows.push([
-          existingTopic !== undefined
-            ? BotKeyboard.url(`👤 ${f.displayName.slice(0, 24)} ✅`, buildTopicUrl(existingTopic))
-            : BotKeyboard.callback(`👤 ${f.displayName.slice(0, 24)}`, `sc:${f.userId}`),
-        ]);
-      }
-    }
-    if (groups.length > 0) {
-      lines.push('', `👥 <b>Nhóm (${groups.length}):</b>`);
-      for (const g of groups) {
-        const existingTopic = store.getTopicByZalo(g.groupId, ThreadType.Group);
-        lines.push(`• ${escapeHtml(g.name)} (<code>${escapeHtml(g.groupId)}</code>)`);
-        rows.push([
-          existingTopic !== undefined
-            ? BotKeyboard.url(`👥 ${g.name.slice(0, 24)} ✅`, buildTopicUrl(existingTopic))
-            : BotKeyboard.callback(`👥 ${g.name.slice(0, 24)}`, `sg:${g.groupId}`),
-        ]);
-      }
-    }
-
-    if (!directUser && friends.length === 0 && groups.length === 0) {
+    if (users.length === 0 && groups.length === 0) {
       await sendBotNotice(config.telegram.groupId, `🔍 Không tìm thấy kết quả cho "${query}".`, { replyTo: topicId });
       return;
     }
 
-    await sendBotHtml(config.telegram.groupId, lines.join('\n'), {
+    const session = createSearchSession({
+      query,
+      friends: users,
+      groups,
+    });
+    const view = renderSearchPage(session, 0);
+
+    await sendBotHtml(config.telegram.groupId, view.html, {
       replyTo: topicId,
-      replyMarkup: BotKeyboard.inline(rows.slice(0, 12)),
+      replyMarkup: view.replyMarkup,
     });
   });
 

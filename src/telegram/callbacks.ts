@@ -22,6 +22,7 @@ import {
   getFriendRequestsMessage,
 } from './commands.js';
 import { registerInfoCallbacks } from './infoPanel.js';
+import { deleteSearchSession, getSearchSession, renderSearchPage } from './searchView.js';
 import {
   buildTopicUrl,
   doLockPoll,
@@ -221,6 +222,35 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
     }
   });
 
+  // sp:<searchId>:<page> (paginate /search results)
+  dp.onCallbackQuery(filters.startsWith('sp:'), async (upd) => {
+    const [, searchId, pageRaw] = (upd.dataStr ?? '').split(':');
+    const session = searchId ? getSearchSession(searchId) : null;
+    if (!session) {
+      await upd.answer({ text: '⚠️ Phiên tìm kiếm đã hết hạn, vui lòng /search lại.', alert: true }).catch(() => undefined);
+      return;
+    }
+    const page = Number(pageRaw) || 0;
+    const view = renderSearchPage(session, page);
+    await upd.answer({}).catch(() => undefined);
+    await upd.editMessage({
+      text: toMtcuteHtml(view.html),
+      replyMarkup: view.replyMarkup,
+    }).catch(() => undefined);
+  });
+
+  // sx:<searchId> (cancel/dismiss /search results)
+  dp.onCallbackQuery(filters.startsWith('sx:'), async (upd) => {
+    const searchId = (upd.dataStr ?? '').slice(3);
+    if (searchId) deleteSearchSession(searchId);
+    await upd.answer({}).catch(() => undefined);
+    try {
+      await upd.client.deleteMessagesById(upd.chat.id, [upd.messageId]);
+    } catch {
+      await upd.editMessage({ text: toMtcuteHtml('<i>❌ Đã huỷ tìm kiếm.</i>') }).catch(() => undefined);
+    }
+  });
+
   // sc:<uid> (open/create friend/user DM topic)
   dp.onCallbackQuery(filters.startsWith('sc:'), async (upd) => {
     const uid = (upd.dataStr ?? '').slice(3);
@@ -263,11 +293,21 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
   dp.onCallbackQuery(filters.startsWith('frq_pg:'), async (upd) => {
     const page = Number((upd.dataStr ?? '').slice('frq_pg:'.length)) || 0;
     const view = await getFriendRequestsMessage(page);
-    await upd.answer({});
+    await upd.answer({}).catch(() => undefined);
     await upd.editMessage({
       text: toMtcuteHtml(view.text),
       ...(view.replyMarkup ? { replyMarkup: view.replyMarkup } : {}),
     }).catch(() => undefined);
+  });
+
+  // frq_x (close /friendrequests message)
+  dp.onCallbackQuery(filters.equals('frq_x'), async (upd) => {
+    await upd.answer({}).catch(() => undefined);
+    try {
+      await upd.client.deleteMessagesById(upd.chat.id, [upd.messageId]);
+    } catch {
+      await upd.editMessage({ text: toMtcuteHtml('<i>❌ Đã đóng danh sách lời mời kết bạn.</i>') }).catch(() => undefined);
+    }
   });
 
   // afr:<uid> or afr:reject:<uid>
