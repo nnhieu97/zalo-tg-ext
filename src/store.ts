@@ -750,6 +750,7 @@ export const aliasCache = {
     _aliasMap.clear();
     _aliasNormToUid.clear();
     this.merge(items);
+    _scheduleDirectoryPersist();
   },
 
   /** Merge aliases/contact display names into the existing cache. */
@@ -825,6 +826,20 @@ export const friendsCache = {
     _friends   = list;
     _friendsTs = Date.now();
     for (const friend of list) upsertAliasFromFriend(friend);
+    _scheduleDirectoryPersist();
+  },
+
+  /** Insert or update a single friend in RAM cache. */
+  upsert(friend: ZaloFriend): void {
+    const idx = _friends.findIndex(f => f.userId === friend.userId);
+    if (idx >= 0) {
+      _friends[idx] = { ..._friends[idx]!, ...friend };
+    } else {
+      _friends.push(friend);
+    }
+    _friendsTs = Date.now();
+    upsertAliasFromFriend(friend);
+    _scheduleDirectoryPersist();
   },
 
   /**
@@ -852,8 +867,16 @@ export const friendsCache = {
     return _friends.find(f => f.userId === userId);
   },
 
+  getAll(): ZaloFriend[] {
+    return [..._friends];
+  },
+
   remove(userId: string): void {
-    _friends = _friends.filter(f => f.userId !== userId);
+    const next = _friends.filter(f => f.userId !== userId);
+    if (next.length !== _friends.length) {
+      _friends = next;
+      _scheduleDirectoryPersist();
+    }
   },
 
   stats(): { count: number } {
@@ -861,22 +884,115 @@ export const friendsCache = {
   },
 };
 
-// ── Groups cache (in-memory, TTL-refreshed) ───────────────────────────────────
+// ── Groups cache (in-memory + disk snapshot) ──────────────────────────────────
 
 export interface ZaloGroup {
   groupId:     string;
   name:        string;
   totalMember: number;
+  /** Group version token from `getAllGroups().gridVerMap` for incremental sync. */
+  version?:    string;
 }
 
 const GROUPS_TTL_MS = 5 * 60 * 1000; // 5 minutes
 let _groups:   ZaloGroup[] = [];
 let _groupsTs: number      = 0;
 
+const _dirCacheFile = path.resolve(config.dataDir, 'directory-cache.json.gz');
+
+interface DirectoryCacheDisk {
+  friends: ZaloFriend[];
+  groups:  ZaloGroup[];
+  aliases: Array<[string, string]>;
+}
+
+let _dirPersistTimer: ReturnType<typeof setTimeout> | null = null;
+function _scheduleDirectoryPersist(): void {
+  if (_dirPersistTimer) return;
+  _dirPersistTimer = setTimeout(() => {
+    _dirPersistTimer = null;
+    try {
+      mkdirSync(path.dirname(_dirCacheFile), { recursive: true });
+      const payload: DirectoryCacheDisk = {
+        friends: _friends,
+        groups:  _groups,
+        aliases: Array.from(_aliasMap.entries()),
+      };
+      const tmp = _dirCacheFile + '.tmp';
+      writeFileSync(tmp, gzipSync(JSON.stringify(payload), { level: 9 }));
+      renameSync(tmp, _dirCacheFile);
+    } catch (e) {
+      console.warn('[directoryCache] Failed to persist:', e);
+    }
+  }, 800);
+  _dirPersistTimer.unref?.();
+}
+
+function _loadDirectoryCache(): void {
+  if (!existsSync(_dirCacheFile)) return;
+  try {
+    const raw = JSON.parse(gunzipSync(readFileSync(_dirCacheFile)).toString('utf8')) as Partial<DirectoryCacheDisk>;
+    if (Array.isArray(raw.aliases)) {
+      for (const [uid, alias] of raw.aliases) {
+        if (uid && alias) {
+          _aliasMap.set(uid, alias);
+          _aliasNormToUid.set(_normName(alias), uid);
+        }
+      }
+    }
+    if (Array.isArray(raw.friends)) {
+      _friends = raw.friends.filter((f): f is ZaloFriend => Boolean(f?.userId));
+      if (_friends.length > 0) _friendsTs = Date.now();
+    }
+    if (Array.isArray(raw.groups)) {
+      _groups = raw.groups.filter((g): g is ZaloGroup => Boolean(g?.groupId));
+      if (_groups.length > 0) _groupsTs = Date.now();
+    }
+  } catch (e) {
+    console.warn('[directoryCache] Failed to load:', e);
+  }
+}
+
 export const groupsCache = {
   set(list: ZaloGroup[]): void {
     _groups   = list;
     _groupsTs = Date.now();
+    _scheduleDirectoryPersist();
+  },
+
+  /** Insert or update a single group while preserving known version/member count when omitted. */
+  upsert(group: Partial<ZaloGroup> & { groupId: string }): void {
+    const idx = _groups.findIndex(g => g.groupId === group.groupId);
+    if (idx >= 0) {
+      const prev = _groups[idx]!;
+      _groups[idx] = {
+        groupId:     group.groupId,
+        name:        group.name ?? prev.name,
+        totalMember: group.totalMember ?? prev.totalMember,
+        version:     group.version ?? prev.version,
+      };
+    } else {
+      _groups.push({
+        groupId:     group.groupId,
+        name:        group.name ?? group.groupId,
+        totalMember: group.totalMember ?? 0,
+        ...(group.version !== undefined ? { version: group.version } : {}),
+      });
+    }
+    _groupsTs = Date.now();
+    _scheduleDirectoryPersist();
+  },
+
+  remove(groupId: string): void {
+    const next = _groups.filter(g => g.groupId !== groupId);
+    if (next.length !== _groups.length) {
+      _groups = next;
+      _scheduleDirectoryPersist();
+    }
+  },
+
+  get(groupId: string): ZaloGroup | undefined {
+    return _groups.find(g => g.groupId === groupId);
   },
 
   search(query: string, limit = 10): ZaloGroup[] {
@@ -901,6 +1017,9 @@ export const groupsCache = {
     return { count: _groups.length };
   },
 };
+
+// Load persisted friends/aliases/groups snapshot immediately on module load
+_loadDirectoryCache();
 
 // ── Sent message store (TG→Zalo direction) ────────────────────────────────────
 

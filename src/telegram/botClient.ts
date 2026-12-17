@@ -23,7 +23,7 @@ export const BOT_COMMANDS = [
   { command: 'restart',        description: 'Khởi động lại bridge (chỉ admin)' },
   { command: 'setup',          description: 'Cấu hình biến env qua wizard (chỉ admin)' },
   { command: 'update',         description: 'Kiểm tra bản cập nhật mới cho bridge' },
-  { command: 'seed',           description: 'Xem mã seed giải mã backup Zalo' },
+  { command: 'reload',         description: 'Đồng bộ lại danh bạ bạn bè & nhóm từ Zalo' },
 ] as const;
 
 let _botClient: TelegramClient | null = null;

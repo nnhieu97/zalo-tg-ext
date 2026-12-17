@@ -2,6 +2,10 @@ import { getZaloApi, resetZaloApi } from './zalo/client.js';
 import { CloseReason, ThreadType } from 'zca-js';
 import { setupZaloHandler } from './zalo/handler.js';
 import {
+  startDirectorySyncSchedule,
+  stopDirectorySyncTimers,
+} from './zalo/directorySync.js';
+import {
   getBotClient,
   startBotClient,
   stopBotClient,
@@ -40,31 +44,11 @@ function notifyBridgeGroup(htmlText: string): void {
 
 // ── Boot Zalo (also used when /login swaps in a fresh API) ───────────────────
 
-async function pruneLeftGroupTopics(api: Awaited<ReturnType<typeof getZaloApi>>): Promise<void> {
-  try {
-    const groups = await api.getAllGroups() as { gridVerMap?: Record<string, string> } | undefined;
-    const activeGroupIds = new Set(Object.keys(groups?.gridVerMap ?? {}));
-    const removed: string[] = [];
-    for (const entry of store.all()) {
-      if (entry.type === 1 && !activeGroupIds.has(entry.zaloId)) {
-        store.remove(entry.topicId);
-        removed.push(`${entry.name} (${entry.zaloId})`);
-      }
-    }
-    if (removed.length > 0) {
-      terminal.status('topics', `pruned ${removed.length} stale mapping(s)`, 'warn');
-    }
-  } catch (err) {
-    console.warn('[Boot] Could not prune stale group topics:', err);
-  }
-}
-
 async function startZalo(
   api: Awaited<ReturnType<typeof getZaloApi>>,
   isReconnect = false,
 ): Promise<void> {
   _activeZaloApi = api;
-  if (!isReconnect) void pruneLeftGroupTopics(api);
   await setupZaloHandler(api);
   if (isReconnect) {
     api.listener.once('connected', () => {
@@ -81,6 +65,8 @@ async function startZalo(
     });
   }
   api.listener.start();
+  // Defer incremental group sync + topic pruning by 5s and schedule 30m periodic sync
+  startDirectorySyncSchedule(() => _activeZaloApi);
   terminal.status('zalo', `listener ${isReconnect ? 're' : ''}started`, 'success');
   if (!_bridgeReadyAnnounced) {
     _bridgeReadyAnnounced = true;
@@ -155,6 +141,7 @@ async function main(): Promise<void> {
       clearTimeout(_reconnectTimer);
       _reconnectTimer = null;
     }
+    stopDirectorySyncTimers();
     try { _activeZaloApi?.listener.stop(); } catch { /* ignore */ }
     // Bound MTProto disconnect + debounced cache persistence so a stuck socket
     // or pending FloodWait can never stall shutdown past 2.5 s.

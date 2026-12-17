@@ -164,6 +164,7 @@ After the bot starts, send `/login` in the Telegram group or in a private chat w
 | `/autoreply` | Configure DM auto-reply behavior. |
 | `/recall` | Recall a Zalo message by replying to the bridged Telegram message. |
 | `/status` | Show bridge health and mapping counts. |
+| `/reload` | Force-refresh friends and groups cache from Zalo. |
 | `/restart` | Request a supervised restart. |
 | `/update` | Check for available project updates. |
 

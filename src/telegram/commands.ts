@@ -17,6 +17,7 @@ import {
 } from '../store.js';
 import { getAutoReplyState, setAutoReplyEnabled, AUTO_REPLY_COOLDOWN_MIN, AUTO_REPLY_MAX_PER_HOUR } from '../zalo/autoReply.js';
 import { replayHistoryMessages, requestGroupHistory, resetMemberCacheLoaded } from '../zalo/handler.js';
+import { refreshGroupsIncremental, syncDirectory } from '../zalo/directorySync.js';
 import { triggerQRLogin } from '../zalo/client.js';
 import { triggerAppLogin } from '../zalo/loginApp.js';
 import {
@@ -149,59 +150,6 @@ function startWebQrLogin(
 /** Extract space-trimmed argument text after the /command prefix. */
 function getCommandArg(msg: MessageContext): string {
   return (msg.text ?? '').replace(/^\/\S+(?:\s+|$)/, '').trim();
-}
-
-let _friendsSync: Promise<void> | null = null;
-let _groupsSync: Promise<void> | null = null;
-
-export async function refreshFriendsCache(api: ZaloAPI, force = false): Promise<void> {
-  if (!force && friendsCache.isFresh()) return;
-  if (_friendsSync) return _friendsSync;
-  _friendsSync = (async () => {
-    const friends = await api.getAllFriends().catch(() => null as any);
-    if (!Array.isArray(friends)) return;
-    friendsCache.set(friends.map((f: any) => ({
-      userId: String(f.userId ?? f.uid ?? ''),
-      displayName: String(f.displayName ?? f.zaloName ?? f.username ?? f.userId ?? ''),
-      avatar: f.avatar,
-    })).filter((f) => f.userId));
-    for (const f of friendsCache.search('', Number.MAX_SAFE_INTEGER)) {
-      userCache.save(f.userId, f.displayName);
-    }
-  })().finally(() => { _friendsSync = null; });
-  return _friendsSync;
-}
-
-export async function refreshGroupsCache(api: ZaloAPI, force = false): Promise<void> {
-  if (!force && groupsCache.isFresh()) return;
-  if (_groupsSync) return _groupsSync;
-  _groupsSync = (async () => {
-    const groupsResp = await api.getAllGroups().catch(() => null as any);
-    const gIds = Object.keys(groupsResp?.gridVerMap ?? {});
-    if (gIds.length === 0) return;
-    const gList: Array<{ groupId: string; name: string; totalMember: number }> = [];
-    for (let i = 0; i < gIds.length; i += 20) {
-      const batch = gIds.slice(i, i + 20);
-      const info = await api.getGroupInfo(batch).catch(() => null) as any;
-      const map = info?.gridInfoMap ?? {};
-      for (const gid of batch) {
-        const g = map[gid];
-        const tid = store.getTopicByZalo(gid, ThreadType.Group);
-        const mappedName = tid ? store.getEntryByTopic(tid)?.name : undefined;
-        if (g) {
-          gList.push({
-            groupId: gid,
-            name: String(g.name || mappedName || gid),
-            totalMember: Number(g.totalMember ?? 0),
-          });
-        } else if (mappedName) {
-          gList.push({ groupId: gid, name: mappedName, totalMember: 0 });
-        }
-      }
-    }
-    if (gList.length > 0) groupsCache.set(gList);
-  })().finally(() => { _groupsSync = null; });
-  return _groupsSync;
 }
 
 /** Guard helper for commands that must run inside a mapped topic in the bridge group. */
@@ -501,8 +449,6 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
   // /info (unified info & management panel for DM and Group topics)
   registerInfoCommand(dp, state, {
     requireMappedTopic,
-    refreshFriendsCache,
-    refreshGroupsCache,
   });
 
   // /history [count]
@@ -608,8 +554,10 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
       return;
     }
 
-    if (state.currentApi) {
-      await Promise.all([refreshFriendsCache(state.currentApi), refreshGroupsCache(state.currentApi)]);
+    if (state.currentApi && friendsCache.stats().count === 0 && groupsCache.stats().count === 0) {
+      await syncDirectory(state.currentApi, { forceFull: false, pruneTopics: false, includeAliases: false });
+    } else if (state.currentApi && groupsCache.stats().count === 0) {
+      await refreshGroupsIncremental(state.currentApi, { forceFull: false, pruneTopics: false });
     }
 
     const friends = friendsCache.search(query, 8);
@@ -822,8 +770,8 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     await sendBotHtml(config.telegram.groupId, lines.join('\n'), { replyTo: topicId });
   });
 
-  // /seed
-  dp.onNewMessage(filters.command('seed'), async (msg) => {
+  // /reload (force full sync of friends, aliases & groups cache)
+  dp.onNewMessage(filters.command('reload'), async (msg) => {
     if (msg.chat.id !== config.telegram.groupId) return;
     const topicId = getTopicId(msg);
     if (!state.currentApi) {
@@ -833,7 +781,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     const api = state.currentApi;
     await sendBotNotice(config.telegram.groupId, '🔄 Đang đồng bộ lại danh sách bạn bè & nhóm từ Zalo...', { replyTo: topicId });
     try {
-      await Promise.all([refreshFriendsCache(api, true), refreshGroupsCache(api, true)]);
+      await syncDirectory(api, { forceFull: true, pruneTopics: true, includeAliases: true });
 
       await sendBotHtml(
         config.telegram.groupId,
@@ -841,7 +789,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
         { replyTo: topicId },
       );
     } catch (err) {
-      await sendBotNotice(config.telegram.groupId, `❌ Lỗi /seed: ${String(err)}.`, { replyTo: topicId });
+      await sendBotNotice(config.telegram.groupId, `❌ Lỗi /reload: ${String(err)}.`, { replyTo: topicId });
     }
   });
 

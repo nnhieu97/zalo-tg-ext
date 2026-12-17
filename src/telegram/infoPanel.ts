@@ -14,6 +14,7 @@ import {
   type TopicEntry,
 } from '../store.js';
 import { appGetGroupInfo, appGetGroupMembersInfo } from '../zalo/appApi.js';
+import { refreshGroupsIncremental, upsertGroupFromInfo } from '../zalo/directorySync.js';
 import { escapeHtml } from '../utils/format.js';
 import { cleanTemp, downloadToTemp } from '../utils/media.js';
 import { tgQueue } from '../utils/tgQueue.js';
@@ -53,8 +54,6 @@ export interface InfoPanelDeps {
     state: TelegramBridgeState,
     opts?: { groupOnly?: boolean },
   ) => Promise<{ topicId: number; entry: TopicEntry; api: ZaloAPI } | null>;
-  refreshFriendsCache: (api: ZaloAPI, force?: boolean) => Promise<void>;
-  refreshGroupsCache: (api: ZaloAPI, force?: boolean) => Promise<void>;
 }
 
 const _defaultAvatarCache = new Map<'group' | 'user', Buffer>();
@@ -242,11 +241,7 @@ async function fetchUserDetails(
   api: ZaloAPI,
   uid: string,
   fallbackName: string,
-  refreshFriendsCache?: (api: ZaloAPI, force?: boolean) => Promise<void>,
 ): Promise<UserInfoDetails> {
-  if (!friendsCache.isFresh() && refreshFriendsCache) {
-    await refreshFriendsCache(api).catch(() => undefined);
-  }
   const [userResp, fullAvtResp, onlineResp, reqStatusResp] = await Promise.all([
     api.getUserInfo(uid).catch(() => null),
     api.getFullAvatar(uid).catch(() => null),
@@ -369,9 +364,10 @@ async function buildUserAddToGroupView(
   topicId: number,
   d: UserInfoDetails,
   page: number,
-  refreshGroupsCache: (api: ZaloAPI, force?: boolean) => Promise<void>,
 ): Promise<InfoView> {
-  await refreshGroupsCache(api);
+  if (groupsCache.stats().count === 0) {
+    await refreshGroupsIncremental(api, { forceFull: false, pruneTopics: false }).catch(() => undefined);
+  }
   const allGroups = groupsCache.getAll().sort((a, b) => a.name.localeCompare(b.name, 'vi'));
   const related = await api.getRelatedFriendGroup(d.uid).catch(() => null);
   const joinedSet = new Set<string>(related?.groupRelateds?.[d.uid] ?? []);
@@ -857,7 +853,7 @@ export function registerInfoCommand(
 
     const bot = getBotClient();
     if (entry.type === ThreadType.User) {
-      const d = await fetchUserDetails(api, entry.zaloId, entry.name, deps.refreshFriendsCache);
+      const d = await fetchUserDetails(api, entry.zaloId, entry.name);
       const view = buildUserMainView(topicId, d);
       const { source, tempPath } = await fetchAvatarSource(d.avatarUrl, 'user');
       try {
@@ -896,7 +892,6 @@ export function registerInfoCommand(
 export function registerInfoCallbacks(
   dp: Dispatcher,
   state: TelegramBridgeState,
-  deps: Pick<InfoPanelDeps, 'refreshFriendsCache' | 'refreshGroupsCache'>,
 ): void {
   dp.onCallbackQuery(filters.startsWith('i:'), async (upd) => {
     const parts = (upd.dataStr ?? '').split(':');
@@ -939,7 +934,7 @@ export function registerInfoCallbacks(
       if (action === 'm' || action === 'avc') {
         await upd.answer({});
         if (entry.type === ThreadType.User) {
-          const d = await fetchUserDetails(api, entry.zaloId, entry.name, deps.refreshFriendsCache);
+          const d = await fetchUserDetails(api, entry.zaloId, entry.name);
           await editSelf(buildUserMainView(topicId, d));
         } else {
           const g = await fetchGroupDetails(api, entry.zaloId, entry.name);
@@ -950,7 +945,7 @@ export function registerInfoCallbacks(
 
       // ── User (1-1) actions ─────────────────────────────────────────────────
       if (entry.type === ThreadType.User) {
-        const d = await fetchUserDetails(api, entry.zaloId, entry.name, deps.refreshFriendsCache);
+        const d = await fetchUserDetails(api, entry.zaloId, entry.name);
 
         if (action === 'qr') {
           const qrResp = await withZaloRetry(() => api.getQR(d.uid), 'getQR');
@@ -975,7 +970,7 @@ export function registerInfoCallbacks(
         if (action === 'ag') {
           const page = Number(parts[3] ?? '0') || 0;
           await upd.answer({});
-          await editSelf(await buildUserAddToGroupView(api, topicId, d, page, deps.refreshGroupsCache));
+          await editSelf(await buildUserAddToGroupView(api, topicId, d, page));
           return;
         }
 
@@ -988,7 +983,7 @@ export function registerInfoCallbacks(
           const alreadyIn = new Set(related?.groupRelateds?.[d.uid] ?? []);
           if (alreadyIn.has(groupId)) {
             await upd.answer({ text: 'ℹ️ Người này đã ở trong nhóm.' });
-            await editSelf(await buildUserAddToGroupView(api, topicId, d, page, deps.refreshGroupsCache));
+            await editSelf(await buildUserAddToGroupView(api, topicId, d, page));
             return;
           }
 
@@ -997,8 +992,12 @@ export function registerInfoCallbacks(
             await upd.answer({ text: '❌ Không thể thêm vào nhóm này (đã bị chặn hoặc cần duyệt).', alert: true });
             return;
           }
+          const cachedGroup = groupsCache.get(groupId);
+          if (cachedGroup) {
+            groupsCache.upsert({ groupId, totalMember: cachedGroup.totalMember + 1 });
+          }
           await upd.answer({ text: '✅ Đã thêm vào nhóm!' });
-          await editSelf(await buildUserAddToGroupView(api, topicId, d, page, deps.refreshGroupsCache));
+          await editSelf(await buildUserAddToGroupView(api, topicId, d, page));
           return;
         }
 
@@ -1140,7 +1139,7 @@ export function registerInfoCallbacks(
             () => api.acceptFriendRequest(d.uid),
             'acceptFriendRequest',
           );
-          await deps.refreshFriendsCache(api, true).catch(() => undefined);
+          friendsCache.upsert({ userId: d.uid, displayName: d.contactName || d.zaloName || d.uid });
           await upd.answer({ text: '✅ Đã đồng ý kết bạn!' });
           await editSelf(buildUserMainView(topicId, {
             ...d,
@@ -1214,12 +1213,18 @@ export function registerInfoCallbacks(
           await api.removeUserFromGroup(uid, g.groupId);
           await upd.answer({ text: `👢 Đã xóa ${targetName} khỏi nhóm` });
           const updated = await fetchGroupDetails(api, g.groupId, g.name);
-          if (updated) await editSelf(await buildGroupMembersView(api, topicId, updated, page));
+          if (updated) {
+            upsertGroupFromInfo(g.groupId, updated);
+            await editSelf(await buildGroupMembersView(api, topicId, updated, page));
+          }
         } else if (action === 'X') {
           await api.addGroupBlockedMember(uid, g.groupId);
           await upd.answer({ text: `🚫 Đã chặn ${targetName} khỏi nhóm` });
           const updated = await fetchGroupDetails(api, g.groupId, g.name);
-          if (updated) await editSelf(await buildGroupMembersView(api, topicId, updated, page));
+          if (updated) {
+            upsertGroupFromInfo(g.groupId, updated);
+            await editSelf(await buildGroupMembersView(api, topicId, updated, page));
+          }
         }
         return;
       }

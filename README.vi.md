@@ -163,6 +163,7 @@ Sau khi bot chạy, gửi `/login` trong group Telegram hoặc nhắn riêng v�
 | `/autoreply` | Cấu hình tự trả lời DM. |
 | `/recall` | Thu hồi tin Zalo bằng cách reply tin đã bridge trên Telegram. |
 | `/status` | Xem tình trạng bridge và số lượng mapping. |
+| `/reload` | Đồng bộ lại danh sách bạn bè & nhóm từ Zalo vào cache. |
 | `/restart` | Yêu cầu restart nếu đang chạy dưới supervisor. |
 | `/update` | Kiểm tra bản cập nhật. |
 

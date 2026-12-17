@@ -12,6 +12,7 @@ import {
 } from '../store.js';
 import { cancelActiveQRLogin } from '../zalo/client.js';
 import { cancelActiveAppLogin } from '../zalo/loginApp.js';
+import { upsertGroupFromInfo } from '../zalo/directorySync.js';
 import { escapeHtml } from '../utils/format.js';
 import { requestShutdown } from '../lifecycle.js';
 import { getBotClient, isTelegramGroupAdmin } from './botClient.js';
@@ -19,8 +20,6 @@ import { toMtcuteHtml } from './html.js';
 import {
   getActiveLoginSession,
   getFriendRequestsMessage,
-  refreshFriendsCache,
-  refreshGroupsCache,
 } from './commands.js';
 import { registerInfoCallbacks } from './infoPanel.js';
 import {
@@ -206,6 +205,7 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
     }
     try {
       await api.leaveGroup(entry.zaloId);
+      groupsCache.remove(entry.zaloId);
       store.remove(topicId);
       await upd.client.toggleForumTopicClosed({
         chatId: config.telegram.groupId,
@@ -283,6 +283,8 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
         await upd.answer({ text: '❌ Đã từ chối lời mời.' });
       } else {
         await api.acceptFriendRequest(uid);
+        const name = userCache.getName(uid) || uid;
+        friendsCache.upsert({ userId: uid, displayName: name });
         await upd.answer({ text: '✅ Đã đồng ý kết bạn!' });
       }
       const view = await getFriendRequestsMessage(0);
@@ -320,6 +322,10 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
     if (!api) return;
     try {
       await api.joinGroupInviteBox(groupId);
+      const gInfo = await api.getGroupInfo(groupId).catch(() => null) as {
+        gridInfoMap?: Record<string, { name?: string; totalMember?: number }>;
+      } | null;
+      upsertGroupFromInfo(groupId, gInfo?.gridInfoMap?.[groupId]);
       await upd.answer({ text: '✅ Đã tham gia nhóm!' });
       await upd.editMessage({
         text: toMtcuteHtml(`<i>✅ Đã tham gia nhóm <code>${escapeHtml(groupId)}</code>.</i>`),
@@ -330,7 +336,7 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
   });
 
   // /info panel callbacks (`i:...`)
-  registerInfoCallbacks(dp, state, { refreshFriendsCache, refreshGroupsCache });
+  registerInfoCallbacks(dp, state);
 
   // gm:<approve|reject>:<groupId>:<uid> (for live Zalo join_request notifications)
   dp.onCallbackQuery(filters.startsWith('gm:'), async (upd) => {

@@ -55,7 +55,8 @@ import {
 import { createSharedTempPath } from '../utils/sharedTemp.js';
 import { applyZaloMarkupHtml, formatGroupMsgHtml, formatGroupMsg, formatSystemNoticeHtml, groupCaption, isZaloFriendSystemNotice, topicName, truncate, escapeHtml } from '../utils/format.js';
 import type { ZaloStyle } from '../utils/format.js';
-import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, tgReactionEchoStore, reactionSummaryStore, reactionEventDedupeStore, aliasCache, friendsCache, recentlyRecalledMsgIds, recallNotifiedStore, type ZaloQuoteData } from '../store.js';
+import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, tgReactionEchoStore, reactionSummaryStore, reactionEventDedupeStore, aliasCache, friendsCache, groupsCache, recentlyRecalledMsgIds, recallNotifiedStore, type ZaloQuoteData } from '../store.js';
+import { refreshFriendsAndAliases, upsertGroupFromInfo } from './directorySync.js';
 import { tgQueue } from '../utils/tgQueue.js';
 import { zaloApiWithRetry } from '../utils/zaloRetry.js';
 import {
@@ -189,21 +190,18 @@ export async function refreshGroupMemberCache(api: ZaloAPI, groupId: string): Pr
 
 async function populateGroupMemberCache(api: ZaloAPI, groupId: string): Promise<void> {
   try {
-    const totalMember = await (async () => {
-      const info = await api.getGroupInfo(groupId) as { gridInfoMap?: Record<string, { totalMember?: number }> };
-      return info?.gridInfoMap?.[groupId]?.totalMember;
-    })().catch(() => undefined);
-
     // --- Step 1: try PC App endpoint first (group-wpa.zaloapp.com, separate rate-limit) ---
     let groupData = await appGetGroupInfo(groupId);
+    let totalMember = groupData?.totalMember;
     let usedFallback = false;
 
     if (!groupData) {
       usedFallback = true;
       console.warn(`[Zalo] PC App API unavailable for group ${groupId}, falling back to web API (limited for hidden-member groups). Run /loginapp for full data.`);
-      // Fallback: zca-js web API (rate-limited)
+      // Fallback: zca-js web API (rate-limited, single call only)
       const info = await api.getGroupInfo(groupId) as {
         gridInfoMap?: Record<string, {
+          name?: string;
           memVerList?: string[];
           currentMems?: Array<{ id: string; dName?: string; zaloName?: string }>;
           totalMember?: number;
@@ -211,6 +209,8 @@ async function populateGroupMemberCache(api: ZaloAPI, groupId: string): Promise<
         }>;
       };
       groupData = info?.gridInfoMap?.[groupId] ?? null;
+      totalMember = groupData?.totalMember;
+      if (groupData) upsertGroupFromInfo(groupId, groupData);
     }
 
     if (!groupData) {
@@ -307,9 +307,11 @@ async function getCachedGroupInfo(
   if (hit && Date.now() - hit.ts < GROUP_INFO_TTL) return hit;
   try {
     const info = await api.getGroupInfo(zaloId) as ZaloGroupInfoResponse;
+    const raw = info?.gridInfoMap?.[zaloId];
+    if (raw) upsertGroupFromInfo(zaloId, raw);
     const entry: GroupInfoEntry = {
-      name: info?.gridInfoMap?.[zaloId]?.name ?? '',
-      avt:  info?.gridInfoMap?.[zaloId]?.avt,
+      name: raw?.name ?? '',
+      avt:  raw?.avt,
       ts:   Date.now(),
     };
     _groupInfoCache.set(zaloId, entry);
@@ -819,57 +821,29 @@ export async function replayHistoryMessages(messages: ZaloMessage[], gapMs = 250
 }
 
 export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
-  // Pre-populate userCache for all existing group topics on startup.
-  // Stagger calls by 2 s each to avoid triggering the rate limiter (code 221).
+  // Pre-populate userCache for all existing group topics after boot settles (10s delay)
+  // and stagger calls by 2 s each to avoid triggering the rate limiter (code 221).
   const startupGroups = store.all().filter(e => e.type === 1 /* Group */);
-  void (async () => {
-    for (let i = 0; i < startupGroups.length; i++) {
-      const gid = startupGroups[i].zaloId;
-      // A live message may have already warmed this group via the lazy path
-      // (handler below) during the stagger window — don't redo it, and don't
-      // mark groups "loaded" up-front or the lazy path is suppressed for groups
-      // whose cache hasn't actually populated yet.
-      if (_memberCacheLoaded.has(gid)) continue;
-      // Space the calls (a 0 ms gap made this a burst that could trip Zalo's
-      // rate limiter / code 221 on startup with many group topics).
-      if (i > 0) await new Promise(r => setTimeout(r, 2000));
-      _memberCacheLoaded.add(gid);
-      await populateGroupMemberCache(api, gid);
-    }
-  })();
+  if (startupGroups.length > 0) {
+    const timer = setTimeout(() => {
+      void (async () => {
+        for (let i = 0; i < startupGroups.length; i++) {
+          const gid = startupGroups[i].zaloId;
+          if (_memberCacheLoaded.has(gid)) continue;
+          if (i > 0) await new Promise(r => setTimeout(r, 2000));
+          _memberCacheLoaded.add(gid);
+          await populateGroupMemberCache(api, gid);
+        }
+      })();
+    }, 10_000);
+    timer.unref?.();
+  }
 
   // Load address-book names BEFORE attaching listeners so that the first
   // message event already has names available for topic naming.
-  // getAliasList only returns explicitly set aliases (small subset), while
-  // getAllFriends returns the full contact list with displayName already using
-  // the saved contact name when present.
   try {
-    let aliasCount = 0;
-    const aliasResult = await api.getAliasList() as { items?: Array<{ userId: string; alias: string }> };
-    if (aliasResult?.items?.length) {
-      aliasCache.setAll(aliasResult.items);
-      aliasCount = aliasResult.items.length;
-    }
-
-    let friendCount = 0;
-    const friends = await api.getAllFriends() as Array<{
-      userId: string;
-      displayName?: string;
-      zaloName?: string;
-      username?: string;
-    }>;
-    if (Array.isArray(friends) && friends.length) {
-      friendsCache.set(friends.map(f => ({
-        userId:      f.userId,
-        // zca-js User.displayName is the logged-in account's address-book label.
-        // zaloName is the public profile name. Do NOT overwrite displayName with
-        // getAliasList-only aliases, or we lose saved contact names such as "Tỷ cưng".
-        displayName: (f.displayName || f.zaloName || f.username || f.userId).trim(),
-      })));
-      friendCount = friends.length;
-    }
-
-    console.log(`[Zalo] Loaded ${aliasCache.size()} contact names (${aliasCount} aliases, ${friendCount} friends)`);
+    await refreshFriendsAndAliases(api, { includeAliases: true });
+    console.log(`[Zalo] Loaded ${aliasCache.size()} contact names (${friendsCache.stats().count} friends)`);
   } catch (err) {
     console.warn('[Zalo] Failed to load address-book names:', err);
   }
@@ -2744,6 +2718,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           ''
         ).trim();
         if (newName) {
+          groupsCache.upsert({ groupId, name: newName });
           const tId = store.getTopicByZalo(groupId, 1);
           if (tId !== undefined) {
             await tgQueue(() =>
@@ -2766,10 +2741,35 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       const NOTIFY_TYPES = new Set(['join', 'leave', 'remove_member', 'block_member']);
       if (!type || !NOTIFY_TYPES.has(type)) return;
 
+      const members: Array<{ id?: string; dName?: string }> = Array.isArray(data?.updateMembers) ? data.updateMembers : [];
+      const ownUid = String(api.getOwnId?.() ?? '');
+      const involvesOwn = Boolean(ownUid && members.some((m) => String(m.id ?? '') === ownUid));
+
+      if (type === 'join') {
+        for (const m of members) {
+          if (m.id && m.dName?.trim()) userCache.saveForGroup(String(m.id), m.dName.trim(), groupId);
+        }
+        if (involvesOwn) {
+          const info = await api.getGroupInfo(groupId).catch(() => null) as {
+            gridInfoMap?: Record<string, { name?: string; totalMember?: number }>;
+          } | null;
+          upsertGroupFromInfo(groupId, info?.gridInfoMap?.[groupId]);
+        } else {
+          const cached = groupsCache.get(groupId);
+          if (cached) groupsCache.upsert({ groupId, totalMember: cached.totalMember + members.length });
+        }
+      } else if (involvesOwn) {
+        groupsCache.remove(groupId);
+      } else {
+        const cached = groupsCache.get(groupId);
+        if (cached) {
+          groupsCache.upsert({ groupId, totalMember: Math.max(0, cached.totalMember - members.length) });
+        }
+      }
+
       const topicId = store.getTopicByZalo(groupId, 1 /* Group */);
       if (topicId === undefined) return;
 
-      const members: Array<{ dName?: string }> = Array.isArray(data?.updateMembers) ? data.updateMembers : [];
       const names = members.map(m => m.dName?.trim() || '?').join(', ') || 'Ai đó';
       const actor  = data?.creatorId === data?.sourceId ? '' : '';  // unused for now
       void actor;
@@ -2794,10 +2794,44 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
     }
   });
 
-  // ── Friend events (lời mời kết bạn, chấp nhận, ...) ──────────────────────
+  // ── Friend events (lời mời kết bạn, chấp nhận, hủy kết bạn) ─────────────────
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   api.listener.on('friend_event', async (evt: any) => {
     try {
+      // Keep friendsCache in sync immediately when friends are added/removed
+      if (evt.type === FriendEventType.ADD) {
+        const uid = String(evt.data || evt.threadId || '').trim();
+        if (uid) {
+          let displayName = userCache.getName(uid) || uid;
+          try {
+            const resp = await api.getUserInfo(uid) as {
+              changed_profiles?: Record<string, { displayName?: string; zaloName?: string }>;
+              unchanged_profiles?: Record<string, { displayName?: string; zaloName?: string }>;
+            };
+            const uidKey = uid.includes('_') ? uid : `${uid}_0`;
+            const profile =
+              resp?.changed_profiles?.[uidKey] ??
+              resp?.changed_profiles?.[uid] ??
+              resp?.unchanged_profiles?.[uidKey] ??
+              resp?.unchanged_profiles?.[uid];
+            displayName = profile?.displayName?.trim() || profile?.zaloName?.trim() || displayName;
+          } catch { /* fallback to cached name */ }
+          friendsCache.upsert({ userId: uid, displayName });
+          if (displayName !== uid) userCache.save(uid, displayName);
+          console.log(`[ZaloHandler] FriendEvent ADD synced friend ${uid} (${displayName})`);
+        }
+        return;
+      }
+
+      if (evt.type === FriendEventType.REMOVE) {
+        const uid = String(evt.data || evt.threadId || '').trim();
+        if (uid) {
+          friendsCache.remove(uid);
+          console.log(`[ZaloHandler] FriendEvent REMOVE removed friend ${uid}`);
+        }
+        return;
+      }
+
       // Only care about incoming friend request (someone requesting to be our friend)
       if (evt.type !== FriendEventType.REQUEST) return;
       // isSelf = we sent the request, skip

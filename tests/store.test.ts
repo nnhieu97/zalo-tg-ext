@@ -433,19 +433,36 @@ test('msgStore.getLastQuoteByZalo returns the newest quote with valid numeric ms
   assert.equal(msgStore.getLastQuoteByZalo('u-nonexistent', 0), undefined);
 });
 
-test('friendsCache.remove and groupsCache.getAll maintain cache snapshots', () => {
+test('friendsCache.remove and groupsCache.getAll maintain cache snapshots', async () => {
   friendsCache.set([
     { userId: 'fr-rm-1', displayName: 'One' },
     { userId: 'fr-rm-2', displayName: 'Two' },
   ]);
+  friendsCache.upsert({ userId: 'fr-rm-3', displayName: 'Three', alias: 'Ba' });
   friendsCache.remove('fr-rm-1');
   assert.equal(friendsCache.get('fr-rm-1'), undefined);
   assert.equal(friendsCache.get('fr-rm-2')?.displayName, 'Two');
+  assert.equal(friendsCache.get('fr-rm-3')?.alias, 'Ba');
+  assert.equal(friendsCache.getAll().length, 2);
 
-  groupsCache.set([{ groupId: 'gr-all-1', name: 'Nhóm Test', totalMember: 5 }]);
+  groupsCache.set([{ groupId: 'gr-all-1', name: 'Nhóm Test', totalMember: 5, version: 'v1' }]);
+  groupsCache.upsert({ groupId: 'gr-all-1', name: 'Nhóm Đổi Tên' });
+  assert.equal(groupsCache.get('gr-all-1')?.version, 'v1');
+  assert.equal(groupsCache.get('gr-all-1')?.totalMember, 5);
+  assert.equal(groupsCache.get('gr-all-1')?.name, 'Nhóm Đổi Tên');
+
+  groupsCache.upsert({ groupId: 'gr-all-2', name: 'Nhóm Hai', totalMember: 3, version: 'v2' });
+  groupsCache.remove('gr-all-1');
   const all = groupsCache.getAll();
   assert.equal(all.length, 1);
-  assert.equal(all[0]?.groupId, 'gr-all-1');
+  assert.equal(all[0]?.groupId, 'gr-all-2');
   all.pop();
   assert.equal(groupsCache.getAll().length, 1);
+
+  // Wait for 800ms debounced persistence to write directory-cache.json.gz
+  await new Promise(r => setTimeout(r, 950));
+  const dirFile = path.join(config.dataDir, 'directory-cache.json.gz');
+  const raw = await readFile(dirFile);
+  assert.equal(raw[0], 0x1F);
+  assert.equal(raw[1], 0x8B);
 });
