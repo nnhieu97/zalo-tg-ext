@@ -365,9 +365,10 @@ test('validateTopicsJson and store.restoreFromJson verify backup integrity and u
     assert.equal(notifyCount, 1);
 
     const backupPayload = JSON.stringify({
+      tgGroupId: config.telegram.groupId,
       topics: {
         '9801': { topicId: 9801, zaloId: 'u-9801', type: 0, name: 'Alice' },
-        '9802': { topicId: 9802, zaloId: 'g-9802', type: 1, name: 'Work Group' },
+        '9802': { topicId: 9802, zaloId: 'g-9802', type: 1, name: 'Work Group', left: true },
       },
       zaloIndex: {
         '0:u-9801': 9801,
@@ -375,15 +376,29 @@ test('validateTopicsJson and store.restoreFromJson verify backup integrity and u
       },
     });
 
+    const wrongGroupPayload = JSON.stringify({
+      tgGroupId: -1009999999,
+      topics: { '9803': { topicId: 9803, zaloId: 'u-9803', type: 0, name: 'Other' } },
+      zaloIndex: { '0:u-9803': 9803 },
+    });
+    assert.equal(store.restoreFromJson(wrongGroupPayload), false);
+
     assert.equal(store.restoreFromJson(backupPayload), true);
     assert.equal(notifyCount, 1); // restoreFromJson must not trigger backup hook
     assert.equal(store.getTopicByZalo('u-9801', 0), 9801);
     assert.equal(store.getEntryByTopic(9802)?.name, 'Work Group');
+    assert.equal(store.getEntryByTopic(9802)?.left, true);
     assert.equal(store.getTopicByZalo('z-9701', 0), undefined);
 
+    assert.equal(store.setLeft(9802, false), true);
+    assert.equal(store.getEntryByTopic(9802)?.left, undefined);
+    assert.equal(store.setLeft(9801, true), false); // never sets left on DM topics
+
     const onDisk = JSON.parse(await readFile(path.join(config.dataDir, 'topics.json'), 'utf8')) as {
+      tgGroupId?: number;
       topics: Record<string, unknown>;
     };
+    assert.equal(onDisk.tgGroupId, config.telegram.groupId);
     assert.equal(Object.keys(onDisk.topics).length, 2);
   } finally {
     setOnTopicsPersisted(null);

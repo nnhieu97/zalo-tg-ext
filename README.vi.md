@@ -158,7 +158,7 @@ Sau khi bot chạy, gửi `/login` trong group Telegram hoặc nhắn riêng v�
 | `/addfriend` | Tìm và gửi lời mời kết bạn bằng số điện thoại. |
 | `/friendrequests` | Duyệt lời mời kết bạn và lời mời nhóm. |
 | `/joingroup` | Vào nhóm Zalo bằng link hoặc invitation box. |
-| `/leavegroup` | Rời nhóm Zalo đang map và đóng topic. |
+| `/leavegroup` | Rời nhóm Zalo đang map (giữ nguyên lịch sử topic). |
 | `/topic` | Liệt kê, xem, xoá hoặc quản lý mapping topic. |
 | `/autoreply` | Cấu hình tự trả lời DM. |
 | `/recall` | Thu hồi tin Zalo bằng cách reply tin đã bridge trên Telegram. |

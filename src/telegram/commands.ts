@@ -406,16 +406,17 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     const topicId = getTopicId(msg);
     const arg = getCommandArg(msg).toLowerCase();
 
+    const topicIcon = (e: TopicEntry) => (e.type === ThreadType.Group ? (e.left ? '🚪' : '👥') : '👤');
+
     if (arg === 'list' || (!topicId && !arg)) {
       const entries = store.all();
       if (entries.length === 0) {
         await sendBotNotice(config.telegram.groupId, '📭 Chưa có topic nào.', { replyTo: topicId });
         return;
       }
-      const lines = entries.map((e, i) => {
-        const kind = e.type === ThreadType.Group ? '👥' : '👤';
-        return `${i + 1}. ${kind} <a href="${buildTopicUrl(e.topicId)}">${escapeHtml(e.name)}</a> — <code>${escapeHtml(e.zaloId)}</code>`;
-      });
+      const lines = entries.map((e, i) => (
+        `${i + 1}. ${topicIcon(e)} <a href="${buildTopicUrl(e.topicId)}">${escapeHtml(e.name)}</a> — <code>${escapeHtml(e.zaloId)}</code>`
+      ));
       await sendLongHtml(config.telegram.groupId, `📋 <b>Danh sách topic (${entries.length}):</b>\n\n${lines.join('\n')}`, topicId);
       return;
     }
@@ -432,21 +433,19 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
 
     if (arg === 'delete') {
       store.remove(topicId);
-      await getBotClient().toggleForumTopicClosed({
-        chatId: config.telegram.groupId,
-        topicId,
-        closed: true,
-      }).catch(() => undefined);
       await sendBotHtml(config.telegram.groupId, `<i>🗑 Đã xoá mapping cho <b>${escapeHtml(entry.name)}</b>.</i>`, { replyTo: topicId });
       return;
     }
 
+    const typeLabel = entry.type === ThreadType.Group
+      ? (entry.left ? '🚪 Nhóm (đã rời)' : '👥 Nhóm')
+      : '👤 Cá nhân';
     await sendBotHtml(
       config.telegram.groupId,
       [
         `📌 <b>Thông tin topic</b>`,
         `• Tên: <b>${escapeHtml(entry.name)}</b>`,
-        `• Loại: ${entry.type === ThreadType.Group ? '👥 Nhóm' : '👤 Cá nhân'}`,
+        `• Loại: ${typeLabel}`,
         `• Zalo ID: <code>${escapeHtml(entry.zaloId)}</code>`,
         `• Topic ID: <code>${entry.topicId}</code>`,
       ].join('\n'),
@@ -701,7 +700,7 @@ export function registerCommands(dp: Dispatcher, state: TelegramBridgeState): vo
     if (!ctx) return;
     await sendBotHtml(
       config.telegram.groupId,
-      `<i>⚠️ Xác nhận rời nhóm Zalo <b>${escapeHtml(ctx.entry.name)}</b> và đóng topic này?</i>`,
+      `<i>⚠️ Xác nhận rời nhóm Zalo <b>${escapeHtml(ctx.entry.name)}</b>?</i>`,
       {
         replyTo: ctx.topicId,
         replyMarkup: BotKeyboard.inline([[

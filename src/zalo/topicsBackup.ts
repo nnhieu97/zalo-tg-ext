@@ -108,6 +108,7 @@ function isMessageMissingError(err: unknown): boolean {
     msg.includes('message_id_invalid')
     || msg.includes('message not found')
     || msg.includes('message_edit_time_expired')
+    || msg.includes('message_author_required')
     || msg.includes("message can't be edited")
   );
 }
@@ -226,8 +227,8 @@ export async function initTopicsBackupAndRestore(
   if (!rawBuf) return;
 
   const rawJson = rawBuf.toString('utf8');
-  if (!validateTopicsJson(rawJson)) {
-    console.warn(`[TopicsBackup] File "${fileName}" tìm thấy nhưng JSON không hợp lệ — bỏ qua.`);
+  if (!validateTopicsJson(rawJson, config.telegram.groupId)) {
+    console.warn(`[TopicsBackup] File "${fileName}" tìm thấy nhưng JSON không hợp lệ hoặc khác TG_GROUP_ID — bỏ qua.`);
     return;
   }
 

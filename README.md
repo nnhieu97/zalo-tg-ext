@@ -159,7 +159,7 @@ After the bot starts, send `/login` in the Telegram group or in a private chat w
 | `/addfriend` | Find and send a friend request by phone number. |
 | `/friendrequests` | Review friend requests and group invitations. |
 | `/joingroup` | Join a Zalo group from a link or invitation box. |
-| `/leavegroup` | Leave the mapped Zalo group and close the topic. |
+| `/leavegroup` | Leave the mapped Zalo group (keeps topic history). |
 | `/topic` | List, inspect, delete or manage topic mappings. |
 | `/autoreply` | Configure DM auto-reply behavior. |
 | `/recall` | Recall a Zalo message by replying to the bridged Telegram message. |

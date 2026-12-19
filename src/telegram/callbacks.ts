@@ -67,7 +67,7 @@ async function openOrCreateTopicCallback(
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (/thread not found|TOPIC_DELETED|TOPIC_CLOSED|TOPIC_ID_INVALID/i.test(msg)) {
+        if (/thread not found|TOPIC_DELETED|TOPIC_ID_INVALID/i.test(msg)) {
           store.remove(topicId);
           topicId = undefined;
         }
@@ -207,12 +207,7 @@ export function registerCallbacks(dp: Dispatcher, state: TelegramBridgeState): v
     try {
       await api.leaveGroup(entry.zaloId);
       groupsCache.remove(entry.zaloId);
-      store.remove(topicId);
-      await upd.client.toggleForumTopicClosed({
-        chatId: config.telegram.groupId,
-        topicId,
-        closed: true,
-      }).catch(() => undefined);
+      store.setLeft(topicId, true);
       await upd.answer({ text: '✅ Đã rời nhóm' });
       await upd.editMessage({
         text: toMtcuteHtml(`<i>🚪 Đã rời nhóm <b>${escapeHtml(entry.name)}</b>.</i>`),

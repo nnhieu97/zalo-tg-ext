@@ -12,6 +12,11 @@ import { extractReactionTargetMsgIds, resolveNativeTelegramReactionPlan } from '
 import { fetchEcardReminderTitle, parseEcardReminderRef } from './reminder.js';
 import { formatZaloCallText, parseZaloCallEvent } from './call.js';
 import { formatZaloContactCardHtml, parseZaloContactCard, type ZaloContactCard } from './contact.js';
+import {
+  classifyGroupMembershipEvent,
+  isGroupDispersedOnZalo,
+  type GroupMembershipActionType,
+} from './groupEvent.js';
 import { ZALO_MSG_TYPES } from './types.js';
 import { store, type TgSendBase } from '../store.js';
 import { getBotClient } from '../telegram/botClient.js';
@@ -517,7 +522,7 @@ async function getOrCreateTopic(
  */
 function isTopicDeletedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /message thread not found|thread not found|TOPIC_DELETED|TOPIC_CLOSED|TOPIC_ID_INVALID/i.test(msg);
+  return /message thread not found|thread not found|TOPIC_DELETED|TOPIC_ID_INVALID/i.test(msg);
 }
 
 /**
@@ -823,7 +828,7 @@ export async function replayHistoryMessages(messages: ZaloMessage[], gapMs = 250
 export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
   // Pre-populate userCache for all existing group topics after boot settles (10s delay)
   // and stagger calls by 2 s each to avoid triggering the rate limiter (code 221).
-  const startupGroups = store.all().filter(e => e.type === 1 /* Group */);
+  const startupGroups = store.all().filter(e => e.type === 1 /* Group */ && !e.left);
   if (startupGroups.length > 0) {
     const timer = setTimeout(() => {
       void (async () => {
@@ -927,6 +932,11 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       // Skip threads explicitly excluded via ZALO_EXCLUDE_THREADS (issue #61)
       if (config.zalo.excludeThreads[`${type}:${zaloId}`]) {
         console.log(`[Zalo→TG] Skip excluded thread ${zaloId} (type=${type})`);
+        return;
+      }
+
+      // Skip local clear-chat / unmapped-thread delete events before hitting Zalo APIs or creating zombie topics
+      if (msgType === 'chat.delete' && (type === ThreadType.User || !store.getTopicByZalo(zaloId, type))) {
         return;
       }
 
@@ -2179,6 +2189,11 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
               ? String(item.destId)
               : undefined;
 
+          // Ignore local conversation-clear ("Xoá trò chuyện" / deleteChat) where globalDelMsgId === 0
+          if (!globalId && (type === ThreadType.User || destId === zaloId)) {
+            continue;
+          }
+
           // Lookup lần lượt: msgStore (Zalo→TG messages) rồi sentMsgStore (TG→Zalo messages)
           const tgMsgId =
             (globalId ? (msgStore.getTgMsgId(globalId) ?? sentMsgStore.getByZaloMsgId(globalId)) : undefined) ??
@@ -2743,52 +2758,60 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
 
       const members: Array<{ id?: string; dName?: string }> = Array.isArray(data?.updateMembers) ? data.updateMembers : [];
       const ownUid = String(api.getOwnId?.() ?? '');
-      const involvesOwn = Boolean(ownUid && members.some((m) => String(m.id ?? '') === ownUid));
+      const creatorId = String(data?.creatorId ?? '');
+      const sourceId = String(data?.sourceId ?? '');
+      const involvesCreator = Boolean(creatorId && members.some((m) => String(m.id ?? '') === creatorId));
+      const creatorIsSource = Boolean(creatorId && sourceId && sourceId === creatorId);
+      const isDispersed = type === 'leave' && (involvesCreator || creatorIsSource)
+        ? await isGroupDispersedOnZalo(api, groupId)
+        : false;
+
+      const topicId = store.getTopicByZalo(groupId, 1 /* Group */);
+      const wasAlreadyLeft = topicId !== undefined && store.getEntryByTopic(topicId)?.left === true;
+
+      const plan = classifyGroupMembershipEvent({
+        type: type as GroupMembershipActionType,
+        members,
+        ownUid,
+        isDispersed,
+        wasAlreadyLeft,
+      });
 
       if (type === 'join') {
         for (const m of members) {
           if (m.id && m.dName?.trim()) userCache.saveForGroup(String(m.id), m.dName.trim(), groupId);
         }
-        if (involvesOwn) {
-          const info = await api.getGroupInfo(groupId).catch(() => null) as {
-            gridInfoMap?: Record<string, { name?: string; totalMember?: number }>;
-          } | null;
-          upsertGroupFromInfo(groupId, info?.gridInfoMap?.[groupId]);
-        } else {
-          const cached = groupsCache.get(groupId);
-          if (cached) groupsCache.upsert({ groupId, totalMember: cached.totalMember + members.length });
-        }
-      } else if (involvesOwn) {
+      }
+
+      if (plan.groupsCacheAction === 'upsertFromInfo') {
+        const info = await api.getGroupInfo(groupId).catch(() => null) as {
+          gridInfoMap?: Record<string, { name?: string; totalMember?: number }>;
+        } | null;
+        upsertGroupFromInfo(groupId, info?.gridInfoMap?.[groupId]);
+      } else if (plan.groupsCacheAction === 'remove') {
         groupsCache.remove(groupId);
       } else {
         const cached = groupsCache.get(groupId);
         if (cached) {
-          groupsCache.upsert({ groupId, totalMember: Math.max(0, cached.totalMember - members.length) });
+          const delta = plan.groupsCacheAction === 'increment' ? members.length : -members.length;
+          groupsCache.upsert({ groupId, totalMember: Math.max(0, cached.totalMember + delta) });
         }
       }
 
-      const topicId = store.getTopicByZalo(groupId, 1 /* Group */);
       if (topicId === undefined) return;
 
-      const names = members.map(m => m.dName?.trim() || '?').join(', ') || 'Ai đó';
-      const actor  = data?.creatorId === data?.sourceId ? '' : '';  // unused for now
-      void actor;
-
-      let notifText = '';
-      if (type === 'join') {
-        notifText = `➕ <b>${escapeHtml(names)}</b> đã tham gia nhóm.`;
-      } else if (type === 'leave') {
-        notifText = `➖ <b>${escapeHtml(names)}</b> đã rời nhóm.`;
-      } else if (type === 'remove_member') {
-        notifText = `🚫 <b>${escapeHtml(names)}</b> đã bị xóa khỏi nhóm.`;
-      } else if (type === 'block_member') {
-        notifText = `🔒 <b>${escapeHtml(names)}</b> đã bị chặn khỏi nhóm.`;
+      if (plan.storeAction === 'remove') {
+        store.remove(topicId);
+      } else if (plan.storeAction === 'setLeft') {
+        store.setLeft(topicId, true);
+      } else if (plan.storeAction === 'clearLeft') {
+        store.setLeft(topicId, false);
       }
 
-      if (!notifText) return;
-
-      await sendBotText(`<i>${notifText}</i>`, { threadId: topicId });
-      console.log(`[ZaloHandler] GroupEvent type=${type} group=${groupId}`);
+      if (plan.notifHtml) {
+        await sendBotText(plan.notifHtml, { threadId: topicId });
+      }
+      console.log(`[ZaloHandler] GroupEvent type=${type} group=${groupId}${isDispersed ? ' (dispersed)' : ''}`);
     } catch (err) {
       console.error('[ZaloHandler] GroupEvent error:', err);
     }
@@ -2985,7 +3008,7 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
   // ── Đồng bộ mute lúc khởi động / reconnect: 1 chiều Zalo → Telegram ────────
   const runStartupMuteSync = async () => {
     if (!config.zalo.muteSilentMirror || !isUserClientReady()) return;
-    const entries = store.all();
+    const entries = store.all().filter(e => !e.left);
     if (entries.length === 0) return;
 
     let zaloMutes: { groups: Map<string, number>; peers: Map<string, number> };

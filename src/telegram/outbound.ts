@@ -108,6 +108,8 @@ function recordSentMessage(
       zaloId,
       threadType,
     });
+    const tid = threadType === 1 ? store.getTopicByZalo(zaloId, 1) : undefined;
+    if (tid !== undefined) store.setLeft(tid, false);
   }
   return stringIds;
 }
@@ -339,6 +341,7 @@ async function handleOutboundPoll(
       options,
     };
     pollStore.save(entry);
+    if (threadType === 1) store.setLeft(topicId, false);
     await refreshPollScore(entry, api);
   } catch (err) {
     await sendBotNotice(config.telegram.groupId, `❌ Lỗi tạo bình chọn trên Zalo: ${String(err)}.`, { replyTo: topicId }).catch(() => undefined);

@@ -145,24 +145,35 @@ export async function refreshFriendsAndAliases(
   return _friendsSync;
 }
 
-/** Prune stale group topic mappings against `activeGroupIds`. */
-function pruneTopicsAgainstActiveGroups(activeGroupIds: Set<string>): number {
-  const removed: string[] = [];
+/** Sync group `left` flags against `activeGroupIds` without deleting mappings. */
+function syncGroupLeftStateAgainstActiveGroups(activeGroupIds: Set<string>): number {
+  const markedLeft: string[] = [];
+  let rejoined = 0;
   for (const entry of store.all()) {
-    if (entry.type === ThreadType.Group && !activeGroupIds.has(entry.zaloId)) {
-      store.remove(entry.topicId);
-      removed.push(`${entry.name} (${entry.zaloId})`);
+    if (entry.type !== ThreadType.Group) continue;
+    const isActive = activeGroupIds.has(entry.zaloId);
+    if (!isActive && !entry.left) {
+      if (store.setLeft(entry.topicId, true)) {
+        markedLeft.push(`${entry.name} (${entry.zaloId})`);
+      }
+    } else if (isActive && entry.left) {
+      if (store.setLeft(entry.topicId, false)) {
+        rejoined++;
+      }
     }
   }
-  if (removed.length > 0) {
-    terminal.status('topics', `pruned ${removed.length} stale mapping(s)`, 'warn');
+  if (markedLeft.length > 0) {
+    terminal.status('topics', `marked ${markedLeft.length} left group(s)`, 'warn');
   }
-  return removed.length;
+  if (rejoined > 0) {
+    terminal.status('topics', `restored ${rejoined} rejoined group(s)`, 'info');
+  }
+  return markedLeft.length;
 }
 
 /**
  * Sync `groupsCache` via `api.getAllGroups()` and incremental `api.getGroupInfo()` batches.
- * Optionally prunes stale Telegram group topics from the same `getAllGroups()` response.
+ * Optionally updates `left` state on Telegram group topics from the same `getAllGroups()` response.
  */
 export async function refreshGroupsIncremental(
   api: ZaloAPI,
@@ -183,7 +194,7 @@ export async function refreshGroupsIncremental(
     }
 
     const activeIds = new Set(Object.keys(gridVerMap));
-    const prunedTopics = pruneTopics ? pruneTopicsAgainstActiveGroups(activeIds) : 0;
+    const prunedTopics = pruneTopics ? syncGroupLeftStateAgainstActiveGroups(activeIds) : 0;
 
     const currentCached = groupsCache.getAll();
     const { kept, toFetch, removedCount } = computeGroupSyncPlan(gridVerMap, currentCached, forceFull);
@@ -277,7 +288,7 @@ export function startDirectorySyncSchedule(
     if (!api) return;
     void refreshGroupsIncremental(api, { forceFull: false, pruneTopics: true })
       .then((res) => {
-        console.log(`[DirectorySync] Post-boot group sync complete: total=${res.total}, fetched=${res.fetched}, pruned=${res.prunedTopics}`);
+        console.log(`[DirectorySync] Post-boot group sync complete: total=${res.total}, fetched=${res.fetched}, markedLeft=${res.prunedTopics}`);
       })
       .catch((err) => {
         console.warn('[DirectorySync] Post-boot group sync failed:', err);

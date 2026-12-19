@@ -35,13 +35,14 @@ test('computeGroupSyncPlan keeps unchanged versions and selects new/changed grou
   assert.deepEqual(forced.toFetch.sort(), ['g1', 'g2', 'g4']);
 });
 
-test('refreshGroupsIncremental skips getGroupInfo for unchanged groups and prunes stale topics', async () => {
+test('refreshGroupsIncremental skips getGroupInfo for unchanged groups and syncs left state', async () => {
   groupsCache.set([
     { groupId: 'g-keep', name: 'Nhóm Giữ Nguyên', totalMember: 12, version: 'v1' },
     { groupId: 'g-old', name: 'Nhóm Đã Rời', totalMember: 4, version: 'v0' },
   ]);
   store.set({ topicId: 8801, zaloId: 'g-keep', type: 1, name: 'Nhóm Giữ Nguyên' });
   store.set({ topicId: 8802, zaloId: 'g-old', type: 1, name: 'Nhóm Đã Rời' });
+  store.set({ topicId: 8803, zaloId: 'g-rejoin', type: 1, name: 'Nhóm Quay Lại', left: true });
 
   const fetchedBatches: string[][] = [];
   const fakeApi = {
@@ -50,6 +51,7 @@ test('refreshGroupsIncremental skips getGroupInfo for unchanged groups and prune
       gridVerMap: {
         'g-keep': 'v1',
         'g-new': 'v2',
+        'g-rejoin': 'v3',
       },
     }),
     getGroupInfo: async (batch: string[]) => {
@@ -57,6 +59,7 @@ test('refreshGroupsIncremental skips getGroupInfo for unchanged groups and prune
       return {
         gridInfoMap: {
           'g-new': { name: 'Nhóm Mới', totalMember: 7 },
+          'g-rejoin': { name: 'Nhóm Quay Lại', totalMember: 9 },
         },
       };
     },
@@ -68,14 +71,15 @@ test('refreshGroupsIncremental skips getGroupInfo for unchanged groups and prune
     batchDelayMs: 0,
   });
 
-  assert.deepEqual(fetchedBatches, [['g-new']]);
-  assert.equal(res.fetched, 1);
-  assert.equal(res.total, 2);
+  assert.deepEqual(fetchedBatches, [['g-new', 'g-rejoin']]);
+  assert.equal(res.fetched, 2);
+  assert.equal(res.total, 3);
   assert.equal(res.prunedTopics, 1);
   assert.equal(groupsCache.get('g-keep')?.name, 'Nhóm Giữ Nguyên');
   assert.equal(groupsCache.get('g-new')?.name, 'Nhóm Mới');
   assert.equal(groupsCache.get('g-new')?.version, 'v2');
   assert.equal(groupsCache.get('g-old'), undefined);
-  assert.equal(store.getEntryByTopic(8802), undefined);
+  assert.equal(store.getEntryByTopic(8802)?.left, true);
+  assert.equal(store.getEntryByTopic(8803)?.left, undefined);
   assert.equal(store.getEntryByTopic(8801)?.name, 'Nhóm Giữ Nguyên');
 });

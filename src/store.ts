@@ -53,13 +53,16 @@ export interface TopicEntry {
   zaloId:  string;   // threadId (UID for DMs, groupId for groups)
   type:    0 | 1;    // 0 = ThreadType.User, 1 = ThreadType.Group
   name:    string;   // contact name or group name
+  left?:   boolean;  // true when user left / was removed / blocked from group
 }
 
 interface StoreData {
+  /** Bound Telegram supergroup ID (1-1 with this topics.json). */
+  tgGroupId?: number;
   /** topicId (as string key) → entry */
-  topics:    Record<string, TopicEntry>;
+  topics:     Record<string, TopicEntry>;
   /** `${type}:${zaloId}` → topicId */
-  zaloIndex: Record<string, number>;
+  zaloIndex:  Record<string, number>;
 }
 
 // ── Internal ──────────────────────────────────────────────────────────────────
@@ -67,11 +70,21 @@ interface StoreData {
 const filePath = path.resolve(config.dataDir, 'topics.json');
 
 function load(): StoreData {
-  if (!existsSync(filePath)) return { topics: {}, zaloIndex: {} };
+  if (!existsSync(filePath)) return { tgGroupId: config.telegram.groupId, topics: {}, zaloIndex: {} };
   try {
-    return JSON.parse(readFileSync(filePath, 'utf8')) as StoreData;
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as StoreData;
+    if (
+      typeof parsed.tgGroupId === 'number'
+      && parsed.tgGroupId !== config.telegram.groupId
+    ) {
+      console.warn(
+        `[Store] topics.json belongs to TG group ${parsed.tgGroupId}, current TG_GROUP_ID=${config.telegram.groupId} — ignoring stale mappings.`,
+      );
+      return { tgGroupId: config.telegram.groupId, topics: {}, zaloIndex: {} };
+    }
+    return parsed;
   } catch {
-    return { topics: {}, zaloIndex: {} };
+    return { tgGroupId: config.telegram.groupId, topics: {}, zaloIndex: {} };
   }
 }
 
@@ -85,11 +98,25 @@ export function getTopicsFilePath(): string {
   return filePath;
 }
 
-export function validateTopicsJson(rawJson: string): StoreData | null {
+function normalizeTopicEntry(entry: TopicEntry): TopicEntry {
+  return {
+    topicId: entry.topicId,
+    zaloId: entry.zaloId,
+    type: entry.type,
+    name: entry.name,
+    ...(entry.type === 1 && entry.left === true ? { left: true } : {}),
+  };
+}
+
+export function validateTopicsJson(rawJson: string, expectedTgGroupId?: number): StoreData | null {
   try {
     const parsed = JSON.parse(rawJson) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const obj = parsed as Record<string, unknown>;
+    if (obj.tgGroupId !== undefined) {
+      if (typeof obj.tgGroupId !== 'number' || !Number.isSafeInteger(obj.tgGroupId)) return null;
+      if (expectedTgGroupId !== undefined && obj.tgGroupId !== expectedTgGroupId) return null;
+    }
     if (!obj.topics || typeof obj.topics !== 'object' || Array.isArray(obj.topics)) return null;
     if (!obj.zaloIndex || typeof obj.zaloIndex !== 'object' || Array.isArray(obj.zaloIndex)) return null;
 
@@ -115,22 +142,28 @@ export function validateTopicsJson(rawJson: string): StoreData | null {
       ) {
         return null;
       }
-      topics[key] = {
+      topics[key] = normalizeTopicEntry({
         topicId: entry.topicId,
         zaloId: entry.zaloId,
         type: entry.type,
         name: entry.name,
-      };
+        left: entry.left === true,
+      });
       zaloIndex[zaloKey(entry.zaloId, entry.type)] = entry.topicId;
     }
 
-    return { topics, zaloIndex };
+    return {
+      tgGroupId: typeof obj.tgGroupId === 'number' ? obj.tgGroupId : (expectedTgGroupId ?? config.telegram.groupId),
+      topics,
+      zaloIndex,
+    };
   } catch {
     return null;
   }
 }
 
 function persist(data: StoreData, notify = true): void {
+  data.tgGroupId = config.telegram.groupId;
   mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = filePath + '.tmp';
   writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
@@ -177,7 +210,7 @@ export const store = {
       delete _data.topics[String(previousTopicId)];
     }
 
-    _data.topics[String(entry.topicId)] = entry;
+    _data.topics[String(entry.topicId)] = normalizeTopicEntry(entry);
     _data.zaloIndex[key] = entry.topicId;
     persist(_data);
   },
@@ -188,6 +221,21 @@ export const store = {
     if (!entry || entry.name === name) return;
     entry.name = name;
     persist(_data);
+  },
+
+  /** Mark or unmark a group topic mapping as temporarily left/removed/blocked. */
+  setLeft(topicId: number, left: boolean): boolean {
+    const entry = _data.topics[String(topicId)];
+    if (!entry || entry.type !== 1) return false;
+    const isCurrentlyLeft = entry.left === true;
+    if (isCurrentlyLeft === left) return false;
+    if (left) {
+      entry.left = true;
+    } else {
+      delete entry.left;
+    }
+    persist(_data);
+    return true;
   },
 
   /** All entries (for diagnostics). */
@@ -210,7 +258,7 @@ export const store = {
 
   /** Validate JSON backup, persist atomically to disk, and refresh in-memory store. */
   restoreFromJson(rawJson: string): boolean {
-    const validated = validateTopicsJson(rawJson);
+    const validated = validateTopicsJson(rawJson, config.telegram.groupId);
     if (!validated) return false;
     _data = validated;
     persist(_data, false);
