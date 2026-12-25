@@ -1932,18 +1932,35 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
           || (locTitle && lat !== undefined && lng !== undefined ? `${lat.toFixed(6)}, ${lng.toFixed(6)}` : '');
 
         if (lat !== undefined && lng !== undefined && Number.isFinite(lat) && Number.isFinite(lng)) {
+          // Group incoming locations use a 2-message format sent back-to-back (matching stickers):
+          //   1) "<b><i>SenderName</i>:</b>" (carries replyTo quote if any, sent silently)
+          //   2) Location / Venue media
+          const groupHeaderHtml = isGroupIncoming
+            ? groupCaption(bridgeSenderName)
+            : undefined;
+          const locationMsgBase: TgSendOptions = {
+            threadId: topicId,
+            ...(tgBase.silent ? { silent: true } : {}),
+            ...(!groupHeaderHtml && tgBase.replyTo !== undefined ? { replyTo: tgBase.replyTo } : {}),
+          };
+
           const sent = await sendTg(
-            (client, wrapSend) => sendLocationMedia(client, config.telegram.groupId, lat, lng, {
-              ...tgBase,
-              ...(locTitle && locAddress ? { title: locTitle, address: locAddress } : {}),
-              wrapSend,
+            (client, wrapSend) => withTopicSendLock(topicId, async () => {
+              if (groupHeaderHtml) {
+                await sendHtmlText(client, config.telegram.groupId, groupHeaderHtml, {
+                  ...tgBase,
+                  silent: true,
+                  wrapSend,
+                });
+              }
+              return sendLocationMedia(client, config.telegram.groupId, lat, lng, {
+                ...locationMsgBase,
+                ...(locTitle && locAddress ? { title: locTitle, address: locAddress } : {}),
+                wrapSend,
+              });
             }),
             { preferUser: msg.isSelf, threadId: topicId },
           );
-          // Send sender name as a follow-up caption in group chats since sendLocation has no HTML caption
-          if (isGroupIncoming) {
-            await sendBotText(`${groupCaption(bridgeSenderName)}\n📍 ${escapeHtml(locTitle || 'Vị trí')}`, tgBase);
-          }
           saveTgMapping(sent);
         } else {
           // Fallback: Google Maps link
