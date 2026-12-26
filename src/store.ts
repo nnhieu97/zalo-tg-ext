@@ -27,6 +27,9 @@ export function markRecalled(msgId: string): void {
 const RECALL_NOTIFIED_MAX = 20_000;
 const _recallNotifiedMsgIds = new Set<string>();
 export const recallNotifiedStore = {
+  has(msgId: string): boolean {
+    return _recallNotifiedMsgIds.has(msgId);
+  },
   /** Returns true (and marks) if this recall was NOT notified before. */
   markIfFirst(msgId: string): boolean {
     if (_recallNotifiedMsgIds.has(msgId)) return false;
@@ -45,6 +48,98 @@ export const recallNotifiedStore = {
     return { entries: _recallNotifiedMsgIds.size };
   },
 };
+
+export interface PendingUndoEntry {
+  zaloMsgIds: string[];
+  zaloId:     string;
+  threadType: 0 | 1;
+  topicId?:   number;
+  ts:         number;
+}
+
+export interface PendingAdminDeleteEntry extends PendingUndoEntry {
+  actorName: string;
+  silent:    boolean;
+}
+
+const PENDING_MSG_ACTION_TTL_MS = 120_000;
+const PENDING_MSG_ACTION_MAX = 500;
+
+/**
+ * Create a bounded, TTL-pruned in-memory store for Zalo message actions (`undo`,
+ * `chat.delete`) that arrive while the target message is still in-flight.
+ */
+function createPendingMsgActionStore<T extends PendingUndoEntry>() {
+  const byId = new Map<string, T>();
+
+  const prune = (now = Date.now()): void => {
+    for (const [id, entry] of byId) {
+      if (now - entry.ts > PENDING_MSG_ACTION_TTL_MS) byId.delete(id);
+    }
+  };
+
+  const deleteEntry = (entry: T): void => {
+    for (const key of entry.zaloMsgIds) {
+      if (byId.get(key) === entry) byId.delete(key);
+    }
+  };
+
+  return {
+    stash(input: Omit<T, 'ts'>, now = Date.now()): void {
+      const validIds = Array.from(new Set(input.zaloMsgIds.filter(id => id && id !== '0')));
+      if (validIds.length === 0) return;
+      prune(now);
+
+      for (const id of validIds) {
+        const existing = byId.get(id);
+        if (existing) deleteEntry(existing);
+      }
+
+      while (byId.size + validIds.length > PENDING_MSG_ACTION_MAX) {
+        const oldest = byId.values().next().value as T | undefined;
+        if (!oldest) break;
+        deleteEntry(oldest);
+      }
+
+      const entry = { ...input, zaloMsgIds: validIds, ts: now } as T;
+      for (const id of validIds) byId.set(id, entry);
+    },
+
+    consume(zaloMsgIds: readonly string[], now = Date.now()): T | undefined {
+      prune(now);
+      for (const id of zaloMsgIds) {
+        if (!id || id === '0') continue;
+        const entry = byId.get(id);
+        if (!entry) continue;
+        deleteEntry(entry);
+        return entry;
+      }
+      return undefined;
+    },
+
+    clear(): void {
+      byId.clear();
+    },
+
+    stats(): { entries: number } {
+      prune();
+      return { entries: new Set(byId.values()).size };
+    },
+  };
+}
+
+/**
+ * Stash Zalo recall (`undo`) events that arrive while the target message
+ * (e.g. a photo/album/video/file) is still downloading or uploading to Telegram
+ * and has not yet been saved into `msgStore`.
+ */
+export const pendingUndoStore = createPendingMsgActionStore<PendingUndoEntry>();
+
+/**
+ * Stash Zalo admin-delete (`chat.delete`) events that arrive while the target
+ * message is actively downloading or uploading to Telegram.
+ */
+export const pendingAdminDeleteStore = createPendingMsgActionStore<PendingAdminDeleteEntry>();
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -472,6 +567,14 @@ function _evictOne(): void {
   while (_msgKeyOrder.length > MSG_CACHE_MAX) _evictOne();
 }
 
+type MsgMappedListener = (tgMsgId: number, zaloMsgIds: string[], quote: ZaloQuoteData) => void;
+let _onMsgMapped: MsgMappedListener | null = null;
+
+/** Register a hook invoked whenever `msgStore.save()` records a new mapping. */
+export function setOnMsgMapped(fn: MsgMappedListener | null): void {
+  _onMsgMapped = fn;
+}
+
 export const msgStore = {
   /**
    * Save a bidirectional mapping after a Zalo message is forwarded to Telegram.
@@ -516,6 +619,13 @@ export const msgStore = {
     }
     _tgToQuote.set(tgMsgId, mergedQuote);
     _scheduleMsgPersist();
+    if (_onMsgMapped && validIds.length > 0) {
+      try {
+        _onMsgMapped(tgMsgId, validIds, mergedQuote);
+      } catch (err) {
+        console.error('[msgStore] onMsgMapped listener error:', err);
+      }
+    }
   },
 
   /**

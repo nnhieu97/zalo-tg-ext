@@ -9,6 +9,7 @@ import { imageSizeFromFile } from 'image-size/fromFile';
 import type { ZaloAPI, ZaloMessage, ZaloMediaContent, ZaloGroupInfoResponse } from './types.js';
 import { appGetGroupInfo, appGetGroupMembersInfo } from './appApi.js';
 import { extractReactionTargetMsgIds, resolveNativeTelegramReactionPlan } from './reaction.js';
+import { extractUndoTargetMsgIds, extractAdminDeleteTargetMsgIds, isUndoMessagePayload } from './undo.js';
 import { fetchEcardReminderTitle, parseEcardReminderRef } from './reminder.js';
 import { formatZaloCallText, parseZaloCallEvent } from './call.js';
 import { formatZaloContactCardHtml, parseZaloContactCard, type ZaloContactCard } from './contact.js';
@@ -60,7 +61,7 @@ import {
 import { createSharedTempPath } from '../utils/sharedTemp.js';
 import { applyZaloMarkupHtml, formatGroupMsgHtml, formatGroupMsg, formatSystemNoticeHtml, groupCaption, isZaloFriendSystemNotice, topicName, truncate, escapeHtml } from '../utils/format.js';
 import type { ZaloStyle } from '../utils/format.js';
-import { msgStore, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, tgReactionEchoStore, reactionSummaryStore, reactionEventDedupeStore, aliasCache, friendsCache, groupsCache, recentlyRecalledMsgIds, recallNotifiedStore, type ZaloQuoteData } from '../store.js';
+import { msgStore, setOnMsgMapped, userCache, pollStore, sentMsgStore, zaloAlbumStore, reactionEchoStore, tgReactionEchoStore, reactionSummaryStore, reactionEventDedupeStore, aliasCache, friendsCache, groupsCache, recentlyRecalledMsgIds, recallNotifiedStore, pendingUndoStore, pendingAdminDeleteStore, type ZaloQuoteData } from '../store.js';
 import { refreshFriendsAndAliases, upsertGroupFromInfo } from './directorySync.js';
 import { tgQueue } from '../utils/tgQueue.js';
 import { zaloApiWithRetry } from '../utils/zaloRetry.js';
@@ -744,6 +745,45 @@ export function resetMemberCacheLoaded(): void {
  */
 const _inFlightMsgIds = new Set<string>();
 
+/**
+ * Ref-counted set of Zalo message IDs currently in-flight (downloading/uploading
+ * to Telegram). Used so `chat.delete` defers its "chưa được bridge" fallback
+ * until upload completes or fails instead of racing with media uploads.
+ */
+const IN_FLIGHT_UPLOAD_TTL_MS = 120_000;
+const _inFlightUploadRefs = new Map<string, { count: number; timer: ReturnType<typeof setTimeout> }>();
+
+function acquireInFlightUploadIds(ids: readonly string[]): string[] {
+  const valid = Array.from(new Set(ids.filter(id => id && id !== '0')));
+  for (const id of valid) {
+    const existing = _inFlightUploadRefs.get(id);
+    if (existing) clearTimeout(existing.timer);
+    const timer = setTimeout(() => _inFlightUploadRefs.delete(id), IN_FLIGHT_UPLOAD_TTL_MS);
+    timer.unref?.();
+    _inFlightUploadRefs.set(id, { count: (existing?.count ?? 0) + 1, timer });
+  }
+  return valid;
+}
+
+function releaseInFlightUploadIds(ids: readonly string[]): string[] {
+  const fullyReleased: string[] = [];
+  for (const id of ids) {
+    const existing = _inFlightUploadRefs.get(id);
+    if (!existing) continue;
+    existing.count -= 1;
+    if (existing.count <= 0) {
+      clearTimeout(existing.timer);
+      _inFlightUploadRefs.delete(id);
+      fullyReleased.push(id);
+    }
+  }
+  return fullyReleased;
+}
+
+function isAnyInFlightUpload(ids: readonly string[]): boolean {
+  return ids.some(id => _inFlightUploadRefs.has(id));
+}
+
 /** The active 'message' handler, captured so /history can replay messages
  *  through the exact same pipeline AND await each one (guaranteeing order,
  *  which `listener.emit` cannot since the handler is async and not awaited). */
@@ -853,8 +893,174 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
     console.warn('[Zalo] Failed to load address-book names:', err);
   }
 
-  const handleZaloMessage = async (msg: ZaloMessage): Promise<void> => {
+  const findMappedTgMsgId = (ids: readonly string[]): number | undefined => {
+    for (const id of ids) {
+      const tgMsgId = msgStore.getTgMsgId(id) ?? sentMsgStore.getByZaloMsgId(id);
+      if (tgMsgId !== undefined) return tgMsgId;
+    }
+    return undefined;
+  };
+
+  const notifyZaloRecall = async (
+    tgMsgId: number,
+    zaloMsgIds: readonly string[],
+    zaloId: string,
+    type: 0 | 1,
+    topicId: number,
+  ): Promise<void> => {
+    if (zaloMsgIds.some(id => recentlyRecalledMsgIds.has(id))) {
+      console.log(`[ZaloHandler] Undo: skip notification for recently-recalled msgIds=${zaloMsgIds.join(',')}`);
+      return;
+    }
+    if (config.zalo.excludeThreads[`${type}:${zaloId}`]) {
+      console.log(`[ZaloHandler] Undo: skip excluded thread ${zaloId}`);
+      return;
+    }
+    // Dedupe across every known ID for this message (live vs catch-up sync).
+    if (zaloMsgIds.some(id => recallNotifiedStore.has(id))) {
+      console.log(`[ZaloHandler] Undo: already notified for msgIds=${zaloMsgIds.join(',')}, skipping duplicate`);
+      return;
+    }
+    for (const id of zaloMsgIds) recallNotifiedStore.markIfFirst(id);
+
     try {
+      await sendBotText(
+        `<i>🗑 Tin nhắn này đã bị thu hồi trên Zalo.</i>`,
+        { threadId: topicId, replyTo: tgMsgId },
+      );
+      console.log(`[ZaloHandler] Undo: notified recall for TG msg ${tgMsgId} (zaloMsgIds=${zaloMsgIds.join(',')})`);
+    } catch (sendErr) {
+      for (const id of zaloMsgIds) recallNotifiedStore.unmark(id);
+      throw sendErr;
+    }
+  };
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const handleZaloUndo = async (undo: any): Promise<void> => {
+    try {
+      const data = undo?.data;
+      const candidateIds = extractUndoTargetMsgIds(data);
+      if (candidateIds.length === 0) {
+        console.log(`[ZaloHandler] Undo: could not resolve msgId, raw undo data:`, JSON.stringify(data));
+        return;
+      }
+
+      if (candidateIds.some(id => recentlyRecalledMsgIds.has(id))) {
+        console.log(`[ZaloHandler] Undo: skip notification for recently-recalled msgIds=${candidateIds.join(',')}`);
+        return;
+      }
+
+      const zaloId = String(undo?.threadId ?? data?.idTo ?? '');
+      const type = (
+        typeof undo?.isGroup === 'boolean'
+          ? (undo.isGroup ? 1 : 0)
+          : (undo?.type === ThreadType.Group ? 1 : 0)
+      ) as 0 | 1;
+
+      if (zaloId && config.zalo.excludeThreads[`${type}:${zaloId}`]) {
+        console.log(`[ZaloHandler] Undo: skip excluded thread ${zaloId}`);
+        return;
+      }
+
+      const tgMsgId = findMappedTgMsgId(candidateIds);
+      const topicId = zaloId ? store.getTopicByZalo(zaloId, type) : undefined;
+      if (tgMsgId === undefined) {
+        // Message may still be in-flight (e.g. album debounce / media download / TG upload).
+        // Stash the recall briefly so msgStore.save() triggers the notice once mapped.
+        pendingUndoStore.stash({
+          zaloMsgIds: candidateIds,
+          zaloId,
+          threadType: type,
+          topicId,
+        });
+        console.log(`[ZaloHandler] Undo: no TG mapping yet for zaloMsgIds=${candidateIds.join(',')}; stashed for deferred delivery`);
+        return;
+      }
+
+      if (topicId === undefined) return;
+      await notifyZaloRecall(tgMsgId, candidateIds, zaloId, type, topicId);
+    } catch (err) {
+      console.error('[ZaloHandler] Undo error:', err);
+    }
+  };
+
+  const sendAdminDeleteNotice = async (
+    actorName: string,
+    topicId: number,
+    silent: boolean,
+    tgMsgId?: number,
+    logDetail?: string,
+  ): Promise<void> => {
+    const html = tgMsgId !== undefined
+      ? `<i>🗑 Tin nhắn này đã bị <b>${escapeHtml(actorName)}</b> (admin) xoá trên Zalo.</i>`
+      : `<i>🗑 Admin <b>${escapeHtml(actorName)}</b> đã xoá một tin nhắn (chưa được bridge) trên Zalo.</i>`;
+    await sendBotText(html, {
+      threadId: topicId,
+      silent,
+      ...(tgMsgId !== undefined ? { replyTo: tgMsgId } : {}),
+    });
+    if (tgMsgId !== undefined) {
+      console.log(`[ZaloHandler] chat.delete: notified TG msg ${tgMsgId} deleted by ${actorName}${logDetail ? ` (${logDetail})` : ''}`);
+    }
+  };
+
+  const releaseInFlightAndFlushPendingDeletes = (ids: readonly string[]): void => {
+    const released = releaseInFlightUploadIds(ids);
+    if (released.length === 0) return;
+    let pendingDel = pendingAdminDeleteStore.consume(released);
+    while (pendingDel) {
+      const topicId = pendingDel.topicId ?? store.getTopicByZalo(pendingDel.zaloId, pendingDel.threadType);
+      if (topicId !== undefined) {
+        void sendAdminDeleteNotice(pendingDel.actorName, topicId, pendingDel.silent).catch((err) => {
+          console.error('[ZaloHandler] Failed fallback chat.delete notice:', err);
+        });
+      }
+      pendingDel = pendingAdminDeleteStore.consume(released);
+    }
+  };
+
+  const resolvePendingTarget = (
+    pending: { zaloId: string; threadType: 0 | 1; topicId?: number },
+    quote: ZaloQuoteData,
+  ): { zaloId: string; threadType: 0 | 1; topicId: number } | undefined => {
+    const zaloId = pending.zaloId || quote.zaloId;
+    const threadType = pending.zaloId ? pending.threadType : quote.threadType;
+    const topicId = pending.topicId ?? store.getTopicByZalo(zaloId, threadType);
+    return topicId !== undefined ? { zaloId, threadType, topicId } : undefined;
+  };
+
+  setOnMsgMapped((tgMsgId, mappedIds, quote) => {
+    const pendingUndo = pendingUndoStore.consume(mappedIds);
+    if (pendingUndo) {
+      const target = resolvePendingTarget(pendingUndo, quote);
+      if (target) {
+        const allIds = Array.from(new Set([...pendingUndo.zaloMsgIds, ...mappedIds]));
+        void notifyZaloRecall(tgMsgId, allIds, target.zaloId, target.threadType, target.topicId).catch((err) => {
+          console.error('[ZaloHandler] Deferred undo error:', err);
+        });
+      }
+    }
+
+    const pendingDel = pendingAdminDeleteStore.consume(mappedIds);
+    if (pendingDel) {
+      const target = resolvePendingTarget(pendingDel, quote);
+      if (target) {
+        void sendAdminDeleteNotice(pendingDel.actorName, target.topicId, pendingDel.silent, tgMsgId, 'deferred').catch((err) => {
+          console.error('[ZaloHandler] Deferred chat.delete error:', err);
+        });
+      }
+    }
+  });
+
+  const handleZaloMessage = async (msg: ZaloMessage): Promise<void> => {
+    let trackedUploadIds: string[] = [];
+    try {
+      // Catch-up old_messages wraps recalled events as regular messages with content.deleteMsg.
+      if (isUndoMessagePayload(msg?.data)) {
+        await handleZaloUndo(msg);
+        return;
+      }
+
       // Skip TG→Zalo echo (re-emitted by Zalo server) but forward
       // real self messages sent directly from the Zalo app.
       if (msg.isSelf) {
@@ -928,6 +1134,14 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
       const senderUid  = msg.isSelf && ownUid ? ownUid : (msg.data.uidFrom ?? '');
       const senderName = msg.isSelf ? 'Bạn' : (msg.data.dName ?? msg.data.uidFrom);
       const msgType    = msg.data.msgType ?? ZALO_MSG_TYPES.TEXT;
+
+      if (msgType !== 'chat.delete') {
+        trackedUploadIds = acquireInFlightUploadIds([
+          msg.data.msgId ? String(msg.data.msgId).trim() : '',
+          msg.data.realMsgId ? String(msg.data.realMsgId).trim() : '',
+          msg.data.cliMsgId ? String(msg.data.cliMsgId).trim() : '',
+        ]);
+      }
 
       // Skip threads explicitly excluded via ZALO_EXCLUDE_THREADS (issue #61)
       if (config.zalo.excludeThreads[`${type}:${zaloId}`]) {
@@ -1229,13 +1443,18 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         // If childnumber > 0 OR there's already a buffer for this key → album mode
         // (detected via the add callback which reuses or creates the buffer)
 
+        const uniquePhotoMsgIds = Array.from(new Set(zaloMsgIds.filter(id => id && id !== '0')));
+        acquireInFlightUploadIds(uniquePhotoMsgIds);
+
         zaloAlbumStore.add(
           albumKey,
           url,
-          zaloMsgIds,
+          uniquePhotoMsgIds,
           photoCaption,
           { senderName: bridgeSenderName, topicId, tgBase, zaloQuote: zaloQuoteData },
           async (buf) => {
+            const bufMsgIds = buf.items.flatMap(item => item.msgIds);
+            try {
             if (buf.items.length === 1) {
               // Single photo
               const item = buf.items[0]!;
@@ -1327,6 +1546,9 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
               } finally {
                 for (const lp of localPaths) await cleanTemp(lp);
               }
+            }
+            } finally {
+              releaseInFlightAndFlushPendingDeletes(bufMsgIds);
             }
           },
           childnumber,
@@ -2189,53 +2411,37 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         const delActorName = await resolveUserDisplayName(api, delActorUid, 'Admin');
 
         for (const item of deletedItems) {
-          // Zalo gửi các ID của tin bị xoá trong 3 trường:
-          //   globalDelMsgId = server msgId (= globalMsgId / realMsgId)
-          //   clientDelMsgId = client cliMsgId
-          //   destId         = thường là msgId gốc (thêm vào để tăng khả năng tìm thấy)
-          const globalId =
-            item.globalDelMsgId !== undefined && String(item.globalDelMsgId) !== '0'
-              ? String(item.globalDelMsgId)
-              : undefined;
-          const clientId =
-            item.clientDelMsgId !== undefined && String(item.clientDelMsgId) !== '0'
-              ? String(item.clientDelMsgId)
-              : undefined;
-          const destId =
-            item.destId !== undefined && String(item.destId) !== '0'
-              ? String(item.destId)
-              : undefined;
+          const candidateIds = extractAdminDeleteTargetMsgIds(item, type, zaloId);
+          if (candidateIds.length === 0) continue;
 
-          // Ignore local conversation-clear ("Xoá trò chuyện" / deleteChat) where globalDelMsgId === 0
-          if (!globalId && (type === ThreadType.User || destId === zaloId)) {
-            continue;
-          }
-
-          // Lookup lần lượt: msgStore (Zalo→TG messages) rồi sentMsgStore (TG→Zalo messages)
-          const tgMsgId =
-            (globalId ? (msgStore.getTgMsgId(globalId) ?? sentMsgStore.getByZaloMsgId(globalId)) : undefined) ??
-            (clientId ? (msgStore.getTgMsgId(clientId) ?? sentMsgStore.getByZaloMsgId(clientId)) : undefined) ??
-            (destId   ? (msgStore.getTgMsgId(destId)   ?? sentMsgStore.getByZaloMsgId(destId))   : undefined);
-
+          const tgMsgId = findMappedTgMsgId(candidateIds);
           if (tgMsgId === undefined) {
+            if (isAnyInFlightUpload(candidateIds)) {
+              pendingAdminDeleteStore.stash({
+                zaloMsgIds: candidateIds,
+                zaloId,
+                threadType: type,
+                topicId,
+                actorName: delActorName,
+                silent,
+              });
+              console.log(
+                `[ZaloHandler] chat.delete: target in-flight — stashed for deferred delivery (${candidateIds.join(',')})`,
+              );
+              continue;
+            }
+
             // Tin nhắn bị xoá chưa từng được bridge (gửi trước khi bridge start,
             // hoặc từ thiết bị khác) — gửi thông báo chung vào topic, không reply.
             console.log(
-              `[ZaloHandler] chat.delete: no TG mapping — globalDelMsgId=${globalId} clientDelMsgId=${clientId} destId=${destId}`,
+              `[ZaloHandler] chat.delete: no TG mapping — ids=${candidateIds.join(',')}`,
               JSON.stringify(item),
             );
-            await sendBotText(
-              `<i>🗑 Admin <b>${escapeHtml(delActorName)}</b> đã xoá một tin nhắn (chưa được bridge) trên Zalo.</i>`,
-              { threadId: topicId, silent },
-            );
+            await sendAdminDeleteNotice(delActorName, topicId, silent);
             continue;
           }
 
-          await sendBotText(
-            `<i>🗑 Tin nhắn này đã bị <b>${escapeHtml(delActorName)}</b> (admin) xoá trên Zalo.</i>`,
-            { threadId: topicId, replyTo: tgMsgId, silent },
-          );
-          console.log(`[ZaloHandler] chat.delete: notified TG msg ${tgMsgId} deleted by ${delActorName} (${delActorUid})`);
+          await sendAdminDeleteNotice(delActorName, topicId, silent, tgMsgId, delActorUid);
         }
         return;
       }
@@ -2268,6 +2474,10 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
         }
       } else {
         console.error('[ZaloHandler] Error:', err);
+      }
+    } finally {
+      if (trackedUploadIds.length > 0) {
+        releaseInFlightAndFlushPendingDeletes(trackedUploadIds);
       }
     }
   };
@@ -2307,72 +2517,8 @@ export async function setupZaloHandler(api: ZaloAPI): Promise<void> {
   });
 
   // ── Undo (thu hồi tin nhắn) ────────────────────────────────────────────────
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  api.listener.on('undo', async (undo: any) => {
-    try {
-      const data = undo?.data;
-      // The recalled Zalo message ID.
-      // Group chat: content.globalMsgId is set.
-      // Personal chat: globalMsgId=0, realMsgId="0", but content.cliMsgId is the cliMsgId
-      // of the recalled message (which we also store in _zaloToTg via zaloMsgIds).
-      const rawMsgId =
-        (data?.content?.globalMsgId && data.content.globalMsgId !== 0)
-          ? String(data.content.globalMsgId)
-          : (data?.content?.cliMsgId && String(data.content.cliMsgId) !== '0')
-            ? String(data.content.cliMsgId)
-            : '';
-      const zaloMsgId = rawMsgId;
-      if (!zaloMsgId) {
-        console.log(`[ZaloHandler] Undo: could not resolve msgId, raw undo data:`, JSON.stringify(data));
-        return;
-      }
-
-      // Skip notification if we just initiated this recall from Telegram (prevents duplicate "🗑" message)
-      if (recentlyRecalledMsgIds.has(zaloMsgId)) {
-        console.log(`[ZaloHandler] Undo: skip notification for recently-recalled msgId=${zaloMsgId}`);
-        return;
-      }
-
-      const tgMsgId = msgStore.getTgMsgId(zaloMsgId);
-      if (tgMsgId === undefined) {
-        console.log(`[ZaloHandler] Undo: no TG mapping for zaloMsgId=${zaloMsgId}`);
-        return;
-      }
-
-      // Find which topic this message belongs to
-      const zaloId = undo?.threadId ?? data?.idTo;
-      const type   = (undo?.isGroup ? 1 : 0) as 0 | 1;
-      const topicId = store.getTopicByZalo(String(zaloId), type);
-      if (topicId === undefined) return;
-
-      // Skip threads explicitly excluded via ZALO_EXCLUDE_THREADS (issue #61)
-      if (config.zalo.excludeThreads[`${type}:${String(zaloId)}`]) {
-        console.log(`[ZaloHandler] Undo: skip excluded thread ${zaloId}`);
-        return;
-      }
-
-      // Dedupe: the reconnect catch-up sync replays undo events that were
-      // already delivered live — skip the ones we already notified (issue #65).
-      if (!recallNotifiedStore.markIfFirst(zaloMsgId)) {
-        console.log(`[ZaloHandler] Undo: already notified for msgId=${zaloMsgId}, skipping duplicate`);
-        return;
-      }
-
-      try {
-        // Reply to the original forwarded TG message to notify it was recalled on Zalo
-        await sendBotText(
-          `<i>🗑 Tin nhắn này đã bị thu hồi trên Zalo.</i>`,
-          { threadId: topicId, replyTo: tgMsgId },
-        );
-        console.log(`[ZaloHandler] Undo: notified recall for TG msg ${tgMsgId} (zaloMsgId=${zaloMsgId})`);
-      } catch (sendErr) {
-        // Notification failed — unmark so a replayed event can retry it
-        recallNotifiedStore.unmark(zaloMsgId);
-        throw sendErr;
-      }
-    } catch (err) {
-      console.error('[ZaloHandler] Undo error:', err);
-    }
+  api.listener.on('undo', (undo: unknown) => {
+    void handleZaloUndo(undo);
   });
 
   // ── Reaction (cảm xúc) ─────────────────────────────────────────────────────
